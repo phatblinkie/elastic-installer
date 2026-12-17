@@ -302,7 +302,7 @@ services:
       - discovery.type=single-node
       - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
       - bootstrap.memory_lock=true
-      - ES_JAVA_OPTS=-Xms4g -Xmx4g
+      - ES_JAVA_OPTS=-Xms12g -Xmx12g
       - xpack.security.enabled=true
       - xpack.security.fips_mode.enabled=true
       - xpack.security.autoconfiguration.enabled=false
@@ -336,8 +336,8 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: 4g
-    cpus: "2.0"
+    mem_limit: 8g
+    cpus: "8.0"
     logging:
       driver: journald
       options:
@@ -377,8 +377,8 @@ services:
     user: "0"
     security_opt:
       - no-new-privileges:true
-    mem_limit: 2g
-    cpus: "2.0"
+    mem_limit: 8g
+    cpus: "8.0"
     logging:
       driver: journald
       options:
