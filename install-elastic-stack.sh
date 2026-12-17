@@ -1,11 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-
-INSTALLER_VERSION="1.0.5"
-
-# Elastic Stack (Elasticsearch + Kibana + Fleet Server) on RHEL 9 / Podman
-# Works with SELinux enforcing and fapolicyd active.
-# Airgap-ready: install RPMs from RPM_DIR and load images from IMAGE_DIR.
+INSTALLER_VERSION="1.0.6"
 
 STACK_VERSION="${STACK_VERSION:-9.5.6}"
 STACK_DIR="${STACK_DIR:-/opt/elastic-stack}"
@@ -14,12 +9,8 @@ IMAGE_DIR="${IMAGE_DIR:-/root/container-images}"
 ES_IMAGE="docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}"
 KIBANA_IMAGE="docker.elastic.co/kibana/kibana:${STACK_VERSION}"
 AGENT_IMAGE="docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}"
-# Fallback for older naming schemes:
 AGENT_IMAGE_FALLBACK="docker.elastic.co/beats/elastic-agent:${STACK_VERSION}"
 
-# Optional externally supplied TLS material (overrides self-signed cert generation).
-# CERTS_DIR layout: ca/ca.crt, es01/es01.crt|key, kibana/kibana.crt|key,
-#                   fleet-server/fleet-server.crt|key
 CERTS_DIR=""
 EXTERNAL_CA=""
 EXTERNAL_ES_CERT=""    EXTERNAL_ES_KEY=""
@@ -28,11 +19,9 @@ EXTERNAL_FLEET_CERT="" EXTERNAL_FLEET_KEY=""
 
 log() { printf '\n[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
-
 [[ $EUID -eq 0 ]] || die "Run as root (sudo)."
 
-# ---------- args ----------
-MODE="install"  # install|up|down|status
+MODE="install"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --up) MODE="up"; shift ;;
@@ -49,7 +38,7 @@ while [[ $# -gt 0 ]]; do
     --kibana-key) EXTERNAL_KIBANA_KEY="$2"; shift 2 ;;
     --fleet-cert) EXTERNAL_FLEET_CERT="$2"; shift 2 ;;
     --fleet-key) EXTERNAL_FLEET_KEY="$2"; shift 2 ;;
-    -h|--help) sed -n '1,40p' "$0"; exit 0 ;;
+    -h|--help) sed -n '1,30p' "$0"; exit 0 ;;
     *) die "Unknown arg: $1" ;;
   esac
 done
@@ -58,14 +47,12 @@ if [[ "$MODE" == "down" ]]; then cd "$STACK_DIR" && podman-compose -f compose.ya
 if [[ "$MODE" == "status" ]]; then cd "$STACK_DIR" && podman-compose -f compose.yaml ps; exit 0; fi
 if [[ "$MODE" == "up" ]]; then exec "$STACK_DIR/start-stack.sh" up; fi
 
-# ---------- prompts ----------
 DEFAULT_IP=$(hostname -I | awk '{print $1}')
 DEFAULT_HOSTNAME=$(hostname -f)
 read -r -p "Elastic IP address [${DEFAULT_IP}]: " USER_IP
 HOST_IP=${USER_IP:-$DEFAULT_IP}
 read -r -p "Elastic hostname/FQDN [${DEFAULT_HOSTNAME}]: " USER_HOSTNAME
 HOST_NAME=${USER_HOSTNAME:-$DEFAULT_HOSTNAME}
-# Never leave the hostname empty: every external URL (Kibana/Fleet/ES output) uses it.
 [[ -n "$HOST_NAME" ]] || HOST_NAME="$HOST_IP"
 read -r -s -p "Elastic 'elastic' user password [leave blank to generate random]: " USER_ELASTIC_PASSWORD || true
 echo
@@ -78,37 +65,27 @@ fi
 
 log "Installer v${INSTALLER_VERSION} | Stack ${STACK_VERSION} | IP=${HOST_IP} HOST=${HOST_NAME}"
 
-# ---------- RPMs (airgap friendly) ----------
 if compgen -G "$RPM_DIR/*.rpm" > /dev/null; then
-  log "Installing RPMs from $RPM_DIR (disablerepo=* for airgap)..."
+  log "Installing RPMs from $RPM_DIR..."
   dnf install -y --disablerepo='*' "$RPM_DIR"/*.rpm
-else
-  log "No RPMs found in $RPM_DIR; assuming dependencies already installed."
 fi
 
 command -v podman >/dev/null || die "podman not installed"
 command -v podman-compose >/dev/null || die "podman-compose not installed"
 command -v curl >/dev/null || die "curl not installed"
 
-# ---------- fapolicyd rules (must work with fapolicyd active) ----------
 if [ -d /etc/fapolicyd/rules.d ]; then
-  log "Configuring fapolicyd rules for podman/container storage..."
+  log "Configuring fapolicyd rules..."
   cat > /etc/fapolicyd/rules.d/15-podman-containers.rules <<'RULES'
-# Allow podman/container runtime and container storage paths.
-# Early dynamic linker phase: fapolicyd may see exe=/ before subject is resolved.
 allow perm=open exe=/ : path=/etc/ld.so.cache
 allow perm=open exe=/ : ftype=application/x-sharedlib trust=1
 allow perm=execute exe=/ : ftype=application/x-sharedlib trust=1
-
-# Container runtimes
 allow perm=any exe=/usr/bin/crun : all
 allow perm=any exe=/usr/bin/conmon : all
 allow perm=any exe=/usr/bin/podman : all
 allow perm=any exe=/usr/libexec/podman/netavark : all
 allow perm=any exe=/usr/libexec/podman/aardvark-dns : all
 allow perm=any exe=/usr/libexec/podman/catatonit : all
-
-# Container storage/overlay paths (overlay executables are not RPM-trusted)
 allow perm=any all : dir=/var/lib/containers/
 allow perm=any all : dir=/run/containers/
 allow perm=any all : dir=/run/crun/
@@ -121,27 +98,34 @@ RULES
   chmod 644 /etc/fapolicyd/rules.d/15-podman-containers.rules
   fagenrules --load
   systemctl restart fapolicyd
-  systemctl is-active --quiet fapolicyd || die "fapolicyd is not active after rule update"
+  systemctl is-active --quiet fapolicyd || die "fapolicyd is not active"
 fi
 
-# ---------- kernel / firewall / dirs ----------
-log "Configuring vm.max_map_count..."
 echo "vm.max_map_count=262144" > /etc/sysctl.d/99-elastic-stack.conf
 sysctl --system >/dev/null
 
-log "Configuring firewall..."
 if systemctl is-active --quiet firewalld; then
   firewall-cmd --add-port=5601/tcp --add-port=9200/tcp --add-port=8220/tcp --permanent >/dev/null
   firewall-cmd --reload >/dev/null
 fi
 
-log "Creating directories..."
-mkdir -p "$STACK_DIR"/{certs,esdata,kibanadata,fleetdata,images}
-chown -R 1000:0 "$STACK_DIR"/{certs,esdata,kibanadata}
+log "Creating directories and hardened kibana.yml..."
+mkdir -p "$STACK_DIR"/{certs,config,esdata,kibanadata,fleetdata,images}
+chown -R 1000:0 "$STACK_DIR"/{certs,config,esdata,kibanadata}
 chown -R root:root "$STACK_DIR/fleetdata"
-chmod 2770 "$STACK_DIR"/{certs,esdata,kibanadata,fleetdata}
+chmod 2770 "$STACK_DIR"/{certs,config,esdata,kibanadata,fleetdata}
 
-# SELinux contexts for bind mounts
+cat > "$STACK_DIR/config/kibana.yml" <<'KIBANAYML'
+xpack.security.loginAssistanceMessage: |
+  You are accessing a U.S. Government (USG) Information System (IS) that is provided for USG-authorized use only. By using this IS (which includes any device attached to this IS), you consent to the following conditions: The USG routinely intercepts and monitors communications on this IS for purposes including, but not limited to, penetration testing, COMSEC monitoring, network operations and defense, personnel misconduct (PM), law enforcement (LE), and counterintelligence (CI) investigations.
+xpack.security.session.idleTimeout: "15m"
+xpack.security.session.lifespan: "8h"
+server.ssl.supportedProtocols: ["TLSv1.3", "TLSv1.2"]
+server.securityResponseHeaders.strictTransportSecurity: "max-age=31536000; includeSubDomains"
+KIBANAYML
+chown 1000:0 "$STACK_DIR/config/kibana.yml"
+chmod 640 "$STACK_DIR/config/kibana.yml"
+
 if command -v semanage >/dev/null; then
   semanage fcontext -a -t container_file_t "$STACK_DIR(/.*)?" 2>/dev/null || semanage fcontext -m -t container_file_t "$STACK_DIR(/.*)?" 2>/dev/null || true
   restorecon -R "$STACK_DIR" >/dev/null || true
@@ -298,6 +282,16 @@ services:
   es01:
     image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
     container_name: es01
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 24g
+    cpus: "8.0"
+    logging:
+      driver: journald
+      options:
+        tag: "elastic-es01"
     volumes:
       - /opt/elastic-stack/certs:/usr/share/elasticsearch/config/certs:z
       - /opt/elastic-stack/esdata:/usr/share/elasticsearch/data:Z
@@ -308,18 +302,24 @@ services:
       - discovery.type=single-node
       - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
       - bootstrap.memory_lock=true
-      - ES_JAVA_OPTS=-Xms2g -Xmx2g
+      - ES_JAVA_OPTS=-Xms4g -Xmx4g
       - xpack.security.enabled=true
+      - xpack.security.fips_mode.enabled=true
+      - xpack.security.autoconfiguration.enabled=false
+      - xpack.security.audit.enabled=true
+      - xpack.security.audit.logfile.events.include=access_denied,access_granted,anonymous_access_denied,authentication_failed,connection_denied,tampered_request,run_as_denied,run_as_granted
       - xpack.security.http.ssl.enabled=true
       - xpack.security.http.ssl.key=certs/es01/es01.key
       - xpack.security.http.ssl.certificate=certs/es01/es01.crt
       - xpack.security.http.ssl.certificate_authorities=certs/ca/ca.crt
+      - xpack.security.http.ssl.supported_protocols=TLSv1.3,TLSv1.2
+      - xpack.security.http.ssl.cipher_suites=TLS_AES_256_GCM_SHA384,TLS_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
       - xpack.security.transport.ssl.enabled=true
       - xpack.security.transport.ssl.verification_mode=certificate
       - xpack.security.transport.ssl.key=certs/es01/es01.key
       - xpack.security.transport.ssl.certificate=certs/es01/es01.crt
       - xpack.security.transport.ssl.certificate_authorities=certs/ca/ca.crt
-      - xpack.license.self_generated.type=basic
+      - xpack.security.transport.ssl.supported_protocols=TLSv1.3,TLSv1.2
     ulimits:
       memlock: {soft: -1, hard: -1}
     healthcheck:
@@ -332,8 +332,19 @@ services:
   kibana:
     image: docker.elastic.co/kibana/kibana:${STACK_VERSION}
     container_name: kibana
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 4g
+    cpus: "2.0"
+    logging:
+      driver: journald
+      options:
+        tag: "elastic-kibana"
     volumes:
       - /opt/elastic-stack/certs:/usr/share/kibana/config/certs:z
+      - /opt/elastic-stack/config/kibana.yml:/usr/share/kibana/config/kibana.yml:ro,Z
       - /opt/elastic-stack/kibanadata:/usr/share/kibana/data:Z
     ports: ["5601:5601"]
     extra_hosts:
@@ -364,6 +375,14 @@ services:
     image: ${AGENT_IMAGE}
     container_name: fleet-server
     user: "0"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    cpus: "2.0"
+    logging:
+      driver: journald
+      options:
+        tag: "elastic-fleet"
     volumes:
       - /opt/elastic-stack/certs:/usr/share/elastic-agent/certs:z
       - /opt/elastic-stack/fleetdata:/usr/share/elastic-agent/state:Z
