@@ -322,3 +322,100 @@ sudo /root/install-elastic-stack.sh
 - The default `elastic` password is generated randomly unless you supply one; store it safely.
 - Kibana/ES/Fleet listen on all interfaces (ports 5601/9200/8220). Restrict them with
   firewalld or put a reverse proxy/access list in front if the host is network-exposed.
+
+---
+
+## 10. License (automated, offline)
+
+The installer can apply an Elastic license automatically (no internet required).
+
+```bash
+# Apply a plaintext license file during install
+sudo ./install-elastic-stack.sh --license /path/to/license.json
+
+# Apply on an already-installed stack (no reinstall)
+sudo ./install-elastic-stack.sh --apply-license /path/to/license.json
+
+# Use an encrypted license (safe to keep in git) -- prompts for password
+sudo ./install-elastic-stack.sh --apply-license-enc license/license.enc
+
+# Non-interactive decrypt
+sudo ./install-elastic-stack.sh --apply-license-enc license/license.enc --license-pass "$LICENSE_PASS"
+```
+
+Notes:
+- The license JSON is the file downloaded from the Elastic license portal. It is applied with
+  `PUT /_license?acknowledge=true` against the local ES using the CA in `/opt/elastic-stack/certs/ca/ca.crt`.
+- During a full install the license is staged to `/opt/elastic-stack/license.json` (root-only, 0600)
+  and re-applied automatically on `start-stack.sh up` (idempotent).
+- **Do not commit plaintext licenses.** Use the encrypted bundle instead:
+
+```bash
+./airgap/encrypt-license.sh /path/to/license.json license/license.enc   # creates AES-256-CBC PBKDF2 bundle
+```
+
+`license/license.enc` is safe to commit; the plaintext `.json` is ignored by `.gitignore`.
+The installer will auto-detect `license/license.enc` next to the script if no `--license*` arg is given.
+
+---
+
+## 11. Airgapped Elastic Defend (offline Fleet + endpoint protection)
+
+For a fully airgapped deployment (no internet on the Elastic host or endpoints), the stack needs
+three local pieces. The installer can wire them up on the same host:
+
+1. **Local Elastic Package Registry (EPR)** — serves Fleet integration packages (incl. `endpoint`).
+   - Image: `docker.elastic.co/package-registry/distribution:<STACK_VERSION>` (upstream; no Iron Bank
+     EPR image was confirmed). Version must match the stack.
+2. **Local artifact web server** — Iron Bank nginx serving mirrored agent binaries and Elastic Defend
+   endpoint artifacts on port 9080 (configurable).
+3. **Fleet/Kibana airgap config** — `xpack.fleet.isAirGapped: true` and `xpack.fleet.registryUrl` pointed
+   at the local EPR; a Fleet agent binary download source pointing at the local artifact server.
+
+### Prepare on a CONNECTED machine
+
+```bash
+# 1) Pull/save container images (ES/Kibana/Agent + Iron Bank nginx + upstream EPR)
+STACK_VERSION=9.5.6 ./pull-ironbank-images.sh
+
+# 2) Mirror agent binaries + Elastic Defend endpoint artifacts
+STACK_VERSION=9.5.6 DOWNLOAD_BASE_DIR=./artifacts ./airgap/mirror-artifacts.sh
+# mirrors linux x86_64 + windows x86_64 by default (see OS_LIST/LINUX_ARCHES/WINDOWS_ARCHES)
+```
+
+Copy `container-images/` and `artifacts/` to the airgapped host.
+
+### Install (airgapped)
+
+```bash
+sudo ./install-elastic-stack.sh --airgap \
+  --license-enc license/license.enc --license-pass "$LICENSE_PASS" \
+  --artifacts-port 9080
+```
+
+This brings up `package-registry` (EPR) and `elastic-artifacts` (nginx) alongside ES/Kibana/Fleet,
+sets Kibana to airgapped mode + local EPR, and configures a Fleet "Local Airgap Artifacts" agent
+download source (`http://<HOST_NAME>:9080/downloads/`).
+
+### Elastic Defend specifics
+
+- Place mirrored agent binaries under `/opt/elastic-stack/artifacts/downloads/` (layout must match
+  `artifacts.elastic.co/downloads/`).
+- Place mirrored endpoint artifacts under `/opt/elastic-stack/artifacts/endpoint-artifacts/` (layout must
+  match `artifacts.security.elastic.co/`, i.e. keep the `downloads/endpoint/...` paths). The nginx config
+  sets a compatible `ETag` header (required or endpoints will not update artifacts).
+- In the Elastic Defend integration policy (per OS), set the advanced artifact base URL to:
+  - `linux.advanced.artifacts.global.base_url:   http://<HOST_NAME>:9080/endpoint-artifacts`
+  - `windows.advanced.artifacts.global.base_url: http://<HOST_NAME>:9080/endpoint-artifacts`
+  - `mac.advanced.artifacts.global.base_url:     http://<HOST_NAME>:9080/endpoint-artifacts`
+- Refresh endpoint artifacts periodically on a connected machine and re-copy them (see
+  `airgap/mirror-artifacts.sh`; based on Elastic's offline-endpoints docs).
+
+### Image provenance / FIPS notes
+
+- ES, Kibana, Elastic Agent, nginx: Iron Bank images (default).
+- Package Registry (EPR): upstream `docker.elastic.co/package-registry/distribution:<ver>` (no IB image
+  confirmed). FIPS EPR images (`-fips`) are available starting Elastic 9.6; 9.5.6 uses the standard image.
+- Nginx Proxy Manager (`--with-npm`): **NOT Iron Bank, NOT FIPS**. Optional, off by default. Only enable
+  where policy allows; it is intended to help manage TLS for non-Elastic sites on the same host.
+- The host OS is expected to be FIPS-enabled with SELinux + fapolicyd enforcing (installer configures fapolicyd rules).

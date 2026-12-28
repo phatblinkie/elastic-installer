@@ -1,15 +1,39 @@
 #!/bin/bash
 set -euo pipefail
-INSTALLER_VERSION="1.0.6"
+INSTALLER_VERSION="1.1.1"
 
 STACK_VERSION="${STACK_VERSION:-9.5.6}"
 STACK_DIR="${STACK_DIR:-/opt/elastic-stack}"
-RPM_DIR="${RPM_DIR:-/root/rpms}"
-IMAGE_DIR="${IMAGE_DIR:-/root/container-images}"
-ES_IMAGE="docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}"
-KIBANA_IMAGE="docker.elastic.co/kibana/kibana:${STACK_VERSION}"
-AGENT_IMAGE="docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}"
-AGENT_IMAGE_FALLBACK="docker.elastic.co/beats/elastic-agent:${STACK_VERSION}"
+RPM_DIR="${RPM_DIR:-/opt/elastic-installer/rpms}"
+IMAGE_DIR="${IMAGE_DIR:-/opt/elastic-installer/container-images}"
+TMPDIR_BASE="${TMPDIR_BASE:-${STACK_DIR}/tmp}"   # podman load temp dir (needs space for large tars); override with --tmpdir
+
+# Canonical image names match Iron Bank provenance.
+ES_IMAGE="registry1.dso.mil/ironbank/elastic/elasticsearch/elasticsearch:${STACK_VERSION}"
+KIBANA_IMAGE="registry1.dso.mil/ironbank/elastic/kibana/kibana:${STACK_VERSION}"
+AGENT_IMAGE="registry1.dso.mil/ironbank/elastic/beats/elastic-agent:${STACK_VERSION}"
+# Legacy names (old tarballs / old installs) accepted for compatibility.
+ES_IMAGE_LEGACY="docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}"
+KIBANA_IMAGE_LEGACY="docker.elastic.co/kibana/kibana:${STACK_VERSION}"
+AGENT_IMAGE_LEGACY="docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}"
+AGENT_IMAGE_LEGACY2="docker.elastic.co/beats/elastic-agent:${STACK_VERSION}"
+
+# Airgap / Elastic Defend support (opt-in)
+AIRGAP=false
+EPR_IMAGE="docker.elastic.co/package-registry/distribution:${STACK_VERSION}"
+EPR_IMAGE_FIPS="docker.elastic.co/package-registry/distribution:${STACK_VERSION}-fips"
+NGINX_IMAGE="registry1.dso.mil/ironbank/opensource/nginx/nginx:1.31.11"
+ARTIFACTS_PORT="${ARTIFACTS_PORT:-9080}"
+ARTIFACTS_DIR=""          # host dir containing mirrored artifacts (defaults to $STACK_DIR/artifacts)
+
+# Optional NPM (NOT Iron Bank / NOT FIPS) -- off by default
+WITH_NPM=false
+NPM_IMAGE="docker.io/jc21/nginx-proxy-manager:2.12.3"
+
+# License (plaintext JSON, or an openssl-encrypted bundle for safe repo storage)
+LICENSE_FILE=""
+LICENSE_ENC=""
+LICENSE_PASS="${LICENSE_PASS:-}"
 
 CERTS_DIR=""
 EXTERNAL_CA=""
@@ -27,8 +51,21 @@ while [[ $# -gt 0 ]]; do
     --up) MODE="up"; shift ;;
     --down) MODE="down"; shift ;;
     --status) MODE="status"; shift ;;
-    --version) STACK_VERSION="$2"; ES_IMAGE="docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}"; KIBANA_IMAGE="docker.elastic.co/kibana/kibana:${STACK_VERSION}"; AGENT_IMAGE="docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}"; AGENT_IMAGE_FALLBACK="docker.elastic.co/beats/elastic-agent:${STACK_VERSION}"; shift 2 ;;
+    --apply-license) MODE="apply-license"; LICENSE_FILE="${2:-}"; shift 2 ;;
+    --apply-license-enc) MODE="apply-license"; LICENSE_ENC="${2:-}"; shift 2 ;;
+    --license) LICENSE_FILE="$2"; shift 2 ;;
+    --license-enc) LICENSE_ENC="$2"; shift 2 ;;
+    --license-pass) LICENSE_PASS="$2"; shift 2 ;;
+    --airgap) AIRGAP=true; shift ;;
+    --epr-image) EPR_IMAGE="$2"; shift 2 ;;
+    --nginx-image) NGINX_IMAGE="$2"; shift 2 ;;
+    --artifacts-port) ARTIFACTS_PORT="$2"; shift 2 ;;
+    --artifacts-dir) ARTIFACTS_DIR="$2"; shift 2 ;;
+    --with-npm) WITH_NPM=true; shift ;;
+    --npm-image) NPM_IMAGE="$2"; shift 2 ;;
+    --version) STACK_VERSION="$2"; ES_IMAGE="registry1.dso.mil/ironbank/elastic/elasticsearch/elasticsearch:${STACK_VERSION}"; KIBANA_IMAGE="registry1.dso.mil/ironbank/elastic/kibana/kibana:${STACK_VERSION}"; AGENT_IMAGE="registry1.dso.mil/ironbank/elastic/beats/elastic-agent:${STACK_VERSION}"; ES_IMAGE_LEGACY="docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}"; KIBANA_IMAGE_LEGACY="docker.elastic.co/kibana/kibana:${STACK_VERSION}"; AGENT_IMAGE_LEGACY="docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}"; AGENT_IMAGE_LEGACY2="docker.elastic.co/beats/elastic-agent:${STACK_VERSION}"; EPR_IMAGE="docker.elastic.co/package-registry/distribution:${STACK_VERSION}"; EPR_IMAGE_FIPS="docker.elastic.co/package-registry/distribution:${STACK_VERSION}-fips"; shift 2 ;;
     --image-dir) IMAGE_DIR="$2"; shift 2 ;;
+    --tmpdir) TMPDIR_BASE="$2"; shift 2 ;;
     --rpm-dir) RPM_DIR="$2"; shift 2 ;;
     --certs-dir) CERTS_DIR="$2"; shift 2 ;;
     --ca-cert) EXTERNAL_CA="$2"; shift 2 ;;
@@ -38,14 +75,84 @@ while [[ $# -gt 0 ]]; do
     --kibana-key) EXTERNAL_KIBANA_KEY="$2"; shift 2 ;;
     --fleet-cert) EXTERNAL_FLEET_CERT="$2"; shift 2 ;;
     --fleet-key) EXTERNAL_FLEET_KEY="$2"; shift 2 ;;
-    -h|--help) sed -n '1,30p' "$0"; exit 0 ;;
+    -h|--help) sed -n '1,60p' "$0"; exit 0 ;;
     *) die "Unknown arg: $1" ;;
   esac
 done
 
+# ---------- license helpers ----------
+# Decrypts an openssl-encrypted license bundle to stdout.
+# Bundle format: openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -in license.json -out license.enc
+decrypt_license() {
+  local enc="$1" pass="$2"
+  [[ -f "$enc" ]] || die "Encrypted license not found: $enc"
+  command -v openssl >/dev/null 2>&1 || die "openssl is required to decrypt the license"
+  openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -in "$enc" -pass "pass:${pass}"
+}
+
+# Resolve license JSON to a temp file (prints path). Caller removes it.
+resolve_license_file() {
+  local out="$1"
+  if [[ -n "$LICENSE_FILE" ]]; then
+    [[ -f "$LICENSE_FILE" ]] || die "License file not found: $LICENSE_FILE"
+    cp -f "$LICENSE_FILE" "$out"
+    return 0
+  fi
+  local enc="$LICENSE_ENC"
+  if [[ -z "$enc" && -f "$(dirname "$0")/license/license.enc" ]]; then
+    enc="$(dirname "$0")/license/license.enc"
+  fi
+  if [[ -n "$enc" ]]; then
+    [[ -f "$enc" ]] || die "Encrypted license not found: $enc"
+    if [[ -z "$LICENSE_PASS" ]]; then
+      read -r -s -p "License decryption password: " LICENSE_PASS || true; echo
+    fi
+    [[ -n "$LICENSE_PASS" ]] || die "License decryption password required (--license-pass or LICENSE_PASS)"
+    decrypt_license "$enc" "$LICENSE_PASS" > "$out" || { rm -f "$out"; die "Failed to decrypt license (wrong password or corrupt file)"; }
+    return 0
+  fi
+  return 1
+}
+
+apply_license() {
+  local licfile="$1"
+  [[ -f "$licfile" ]] || die "License file not found: $licfile"
+  command -v jq >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1 || die "jq or python3 required to apply license"
+  # Basic sanity check (do not print license contents)
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c "import json; d=json.load(open('$licfile')); assert 'license' in d or 'licenses' in d" 2>/dev/null \
+      || die "License file does not look like an Elastic license JSON"
+  fi
+  local ca="$STACK_DIR/certs/ca/ca.crt"
+  [[ -f "$ca" ]] || die "CA not found at $ca (is the stack installed?)"
+  # shellcheck disable=SC1090
+  set -a; source "$STACK_DIR/.env"; set +a
+  log "Applying Elastic license..."
+  local resp http
+  resp=$(mktemp)
+  http=$(curl -sS --cacert "$ca" -o "$resp" -w '%{http_code}' -u "elastic:${ELASTIC_PASSWORD}" \
+    -X PUT "https://localhost:9200/_license?acknowledge=true" \
+    -H 'Content-Type: application/json' --data-binary @"$licfile" 2>/dev/null || echo 000)
+  if [[ "$http" != "200" ]]; then
+    echo "License apply failed (HTTP $http):" >&2; cat "$resp" >&2; rm -f "$resp"; return 1
+  fi
+  log "License applied. Current license:"
+  curl -sS --cacert "$ca" -u "elastic:${ELASTIC_PASSWORD}" "https://localhost:9200/_license" 2>/dev/null \
+    | python3 -c "import sys,json; d=json.load(sys.stdin)['license']; print('  type={} status={} issued_to={} expiry={}'.format(d.get('type'),d.get('status'),d.get('issued_to'),d.get('expiry_date_in_millis')))" 2>/dev/null || true
+  rm -f "$resp"
+}
+
 if [[ "$MODE" == "down" ]]; then cd "$STACK_DIR" && podman-compose -f compose.yaml down; exit 0; fi
 if [[ "$MODE" == "status" ]]; then cd "$STACK_DIR" && podman-compose -f compose.yaml ps; exit 0; fi
 if [[ "$MODE" == "up" ]]; then exec "$STACK_DIR/start-stack.sh" up; fi
+if [[ "$MODE" == "apply-license" ]]; then
+  tmplic=$(mktemp /tmp/elastic-license.XXXXXX.json)
+  trap 'rm -f "$tmplic"' EXIT
+  resolve_license_file "$tmplic" || die "Provide --license or --license-enc (or place license/license.enc next to installer)"
+  apply_license "$tmplic"
+  rm -f "$tmplic"; trap - EXIT
+  exit 0
+fi
 
 DEFAULT_IP=$(hostname -I | awk '{print $1}')
 DEFAULT_HOSTNAME=$(hostname -f)
@@ -106,6 +213,12 @@ sysctl --system >/dev/null
 
 if systemctl is-active --quiet firewalld; then
   firewall-cmd --add-port=5601/tcp --add-port=9200/tcp --add-port=8220/tcp --permanent >/dev/null
+  if [[ "$AIRGAP" == "true" ]]; then
+    firewall-cmd --add-port=${ARTIFACTS_PORT:-9080}/tcp --permanent >/dev/null
+  fi
+  if [[ "$WITH_NPM" == "true" ]]; then
+    firewall-cmd --add-port=80/tcp --add-port=443/tcp --add-port=81/tcp --permanent >/dev/null
+  fi
   firewall-cmd --reload >/dev/null
 fi
 
@@ -186,27 +299,88 @@ prepare_external_certs() {
 prepare_external_certs
 
 # ---------- images (airgap load or online pull) ----------
+# Use a temp dir with enough space for podman load (default /var/tmp is often too small).
+mkdir -p "$TMPDIR_BASE"
+export TMPDIR="$TMPDIR_BASE"
+
 load_or_pull() {
-  local image="$1" tar="$2"
+  local image="$1" tar="$2"; shift 2
+  local aliases=("$@")
   if podman image exists "$image"; then log "Image present: $image"; return 0; fi
+  # Accept an already-present legacy/alias name and retag to canonical.
+  for alt in "${aliases[@]}"; do
+    if [[ -n "$alt" ]] && podman image exists "$alt"; then
+      log "Retagging $alt -> $image"
+      podman tag "$alt" "$image"
+      return 0
+    fi
+  done
   if [[ -f "$tar" ]]; then
-    log "Loading $image from $tar ..."
+    log "Loading $image from $tar (TMPDIR=$TMPDIR) ..."
     gunzip -c "$tar" | podman load
+    # If the tar contained a legacy name, retag to the canonical name.
+    if ! podman image exists "$image"; then
+      for alt in "${aliases[@]}"; do
+        if [[ -n "$alt" ]] && podman image exists "$alt"; then
+          log "Retagging $alt -> $image"
+          podman tag "$alt" "$image"
+          break
+        fi
+      done
+    fi
+    podman image exists "$image" || die "Loaded $tar but image $image not found (check tar contents/tags)"
   else
     log "Pulling $image ..."
     podman pull "$image"
   fi
 }
-load_or_pull "$ES_IMAGE" "$IMAGE_DIR/elasticsearch-${STACK_VERSION}.tar.gz"
-load_or_pull "$KIBANA_IMAGE" "$IMAGE_DIR/kibana-${STACK_VERSION}.tar.gz"
+
+load_or_pull "$ES_IMAGE" "$IMAGE_DIR/elasticsearch-${STACK_VERSION}.tar.gz" "$ES_IMAGE_LEGACY"
+load_or_pull "$KIBANA_IMAGE" "$IMAGE_DIR/kibana-${STACK_VERSION}.tar.gz" "$KIBANA_IMAGE_LEGACY"
+# Agent: accept either current or legacy names/tarball names.
 if [[ -f "$IMAGE_DIR/elastic-agent-${STACK_VERSION}.tar.gz" ]]; then
-  load_or_pull "$AGENT_IMAGE" "$IMAGE_DIR/elastic-agent-${STACK_VERSION}.tar.gz"
+  load_or_pull "$AGENT_IMAGE" "$IMAGE_DIR/elastic-agent-${STACK_VERSION}.tar.gz" "$AGENT_IMAGE_LEGACY" "$AGENT_IMAGE_LEGACY2"
 elif [[ -f "$IMAGE_DIR/beats-elastic-agent-${STACK_VERSION}.tar.gz" ]]; then
-  load_or_pull "$AGENT_IMAGE_FALLBACK" "$IMAGE_DIR/beats-elastic-agent-${STACK_VERSION}.tar.gz"
-  AGENT_IMAGE="$AGENT_IMAGE_FALLBACK"
+  load_or_pull "$AGENT_IMAGE" "$IMAGE_DIR/beats-elastic-agent-${STACK_VERSION}.tar.gz" "$AGENT_IMAGE_LEGACY" "$AGENT_IMAGE_LEGACY2"
 else
+  if ! podman image exists "$AGENT_IMAGE" && ! podman image exists "$AGENT_IMAGE_LEGACY" && ! podman image exists "$AGENT_IMAGE_LEGACY2"; then
+    podman pull "$AGENT_IMAGE" || die "Missing agent image. Provide $IMAGE_DIR/elastic-agent-${STACK_VERSION}.tar.gz for airgap installs."
+  fi
   if ! podman image exists "$AGENT_IMAGE"; then
-    podman pull "$AGENT_IMAGE" || { log "Falling back to $AGENT_IMAGE_FALLBACK"; podman pull "$AGENT_IMAGE_FALLBACK"; AGENT_IMAGE="$AGENT_IMAGE_FALLBACK"; }
+    for alt in "$AGENT_IMAGE_LEGACY" "$AGENT_IMAGE_LEGACY2"; do
+      if podman image exists "$alt"; then podman tag "$alt" "$AGENT_IMAGE"; break; fi
+    done
+  fi
+fi
+
+if [[ "$AIRGAP" == "true" ]]; then
+  # EPR: upstream Elastic distribution image (no Iron Bank equivalent confirmed).
+  # Prefer a local tarball for true airgap.
+  if [[ -f "$IMAGE_DIR/package-registry-${STACK_VERSION}.tar.gz" ]]; then
+    load_or_pull "$EPR_IMAGE" "$IMAGE_DIR/package-registry-${STACK_VERSION}.tar.gz"
+  elif podman image exists "$EPR_IMAGE"; then
+    log "Image present: $EPR_IMAGE"
+  else
+    log "Pulling $EPR_IMAGE (upstream; not Iron Bank) ..."
+    podman pull "$EPR_IMAGE" || die "Missing EPR image. Provide $IMAGE_DIR/package-registry-${STACK_VERSION}.tar.gz for airgap installs."
+  fi
+
+  # Artifacts web server: Iron Bank nginx preferred.
+  if [[ -f "$IMAGE_DIR/nginx-$(basename "${NGINX_IMAGE##*:}").tar.gz" ]]; then
+    load_or_pull "$NGINX_IMAGE" "$IMAGE_DIR/nginx-$(basename "${NGINX_IMAGE##*:}").tar.gz"
+  elif [[ -f "$IMAGE_DIR/nginx.tar.gz" ]]; then
+    load_or_pull "$NGINX_IMAGE" "$IMAGE_DIR/nginx.tar.gz"
+  else
+    load_or_pull "$NGINX_IMAGE" "$IMAGE_DIR/nginx-${NGINX_IMAGE##*:}.tar.gz"
+  fi
+fi
+
+if [[ "$WITH_NPM" == "true" ]]; then
+  log "NOTE: pulling/loading Nginx Proxy Manager (NOT Iron Bank / NOT FIPS)."
+  if [[ -f "$IMAGE_DIR/nginx-proxy-manager.tar.gz" ]]; then
+    load_or_pull "$NPM_IMAGE" "$IMAGE_DIR/nginx-proxy-manager.tar.gz"
+  else
+    load_or_pull "$NPM_IMAGE" "$IMAGE_DIR/nginx-proxy-manager.tar.gz"
   fi
 fi
 
@@ -226,6 +400,13 @@ fi
 [[ -n "${ELASTIC_PASSWORD:-}" ]] || ELASTIC_PASSWORD=$(openssl rand -base64 24 | tr -dc A-Za-z0-9 | head -c 24)
 [[ -n "${KIBANA_SYSTEM_PASSWORD:-}" ]] || KIBANA_SYSTEM_PASSWORD=$(openssl rand -base64 24 | tr -dc A-Za-z0-9 | head -c 24)
 [[ -n "${ENCRYPTION_KEY:-}" ]] || ENCRYPTION_KEY=$(openssl rand -base64 48 | tr -dc A-Za-z0-9 | head -c 32)
+# Airgap defaults
+EPR_URL=""
+EPR_PORT="${EPR_PORT:-8081}"
+if [[ "$AIRGAP" == "true" ]]; then
+  EPR_URL="http://package-registry:8080"
+fi
+
 cat > "$STACK_DIR/.env" <<EOF
 STACK_VERSION=${STACK_VERSION}
 HOST_IP=${HOST_IP}
@@ -234,8 +415,64 @@ ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
 KIBANA_SYSTEM_PASSWORD=${KIBANA_SYSTEM_PASSWORD}
 ENCRYPTION_KEY=${ENCRYPTION_KEY}
 AGENT_IMAGE=${AGENT_IMAGE}
+AIRGAP=${AIRGAP}
+EPR_IMAGE=${EPR_IMAGE}
+EPR_URL=${EPR_URL}
+EPR_PORT=${EPR_PORT}
+NGINX_IMAGE=${NGINX_IMAGE}
+ARTIFACTS_PORT=${ARTIFACTS_PORT}
+NPM_IMAGE=${NPM_IMAGE}
 EOF
 chmod 600 "$STACK_DIR/.env"
+
+# ---------- license (optional, staged for start-stack.sh) ----------
+LICENSE_STAGED=false
+tmplic=$(mktemp /tmp/elastic-license.XXXXXX.json)
+if resolve_license_file "$tmplic" 2>/dev/null; then
+  install -o root -g root -m 600 "$tmplic" "$STACK_DIR/license.json"
+  LICENSE_STAGED=true
+  log "License staged to $STACK_DIR/license.json (will be applied after Elasticsearch starts)."
+else
+  rm -f "$tmplic"
+  # keep existing staged license if present
+  if [[ -f "$STACK_DIR/license.json" ]]; then LICENSE_STAGED=true; fi
+fi
+rm -f "$tmplic"
+
+# ---------- airgap artifact server config (nginx, Iron Bank) ----------
+# Serves:
+#   /downloads/                -> mirrored Elastic agent/endpoint binaries (artifacts.elastic.co layout)
+#   /endpoint-artifacts/       -> mirrored Elastic Defend endpoint artifacts (artifacts.security.elastic.co layout)
+# ETag is required for Elastic Defend artifact updates.
+mkdir -p "$STACK_DIR"/{artifacts/downloads,artifacts/endpoint-artifacts,artifacts/nginx}
+cat > "$STACK_DIR/artifacts/nginx/artifacts.conf" <<'NGINX'
+map $sent_http_etag $elastic_etag {
+  "~(.*)-(.*)" "$1$2";
+}
+server {
+  listen 8080;
+  server_name _;
+  root /usr/share/nginx/html;
+
+  location /downloads/ {
+    alias /usr/share/nginx/html/downloads/;
+    autoindex on;
+    add_header ETag "$elastic_etag";
+  }
+
+  location /endpoint-artifacts/ {
+    alias /usr/share/nginx/html/endpoint-artifacts/;
+    autoindex on;
+    add_header ETag "$elastic_etag";
+  }
+
+  location = /health {
+    return 200 'ok';
+    add_header Content-Type text/plain;
+  }
+}
+NGINX
+chmod 644 "$STACK_DIR/artifacts/nginx/artifacts.conf"
 
 # ---------- compose ----------
 cat > "$STACK_DIR/compose.yaml" <<'YAML'
@@ -364,6 +601,8 @@ services:
       - XPACK_REPORTING_ENCRYPTIONKEY=${ENCRYPTION_KEY}
       - XPACK_FLEET_AGENTS_FLEET_SERVER_HOSTS=["https://${HOST_NAME}:8220"]
       - XPACK_FLEET_AGENTS_ELASTICSEARCH_HOSTS=["https://${HOST_NAME}:9200"]
+      - XPACK_FLEET_ISAIRGAPPED=${AIRGAP:-false}
+      - XPACK_FLEET_REGISTRYURL=${EPR_URL:-}
     healthcheck:
       test: ["CMD-SHELL", "curl -s -k https://localhost:5601/api/status | grep -q '\"level\":\"available\"'"]
       interval: 10s
@@ -409,11 +648,95 @@ services:
       - ELASTICSEARCH_HOST=https://${HOST_NAME}:9200
       - ELASTICSEARCH_CA=/usr/share/elastic-agent/certs/ca/ca.crt
     networks: [elastic]
+YAML
+
+# Append airgap services when requested (EPR + artifact web server).
+if [[ "${AIRGAP}" == "true" ]]; then
+  cat >> "$STACK_DIR/compose.yaml" <<'YAML'
+
+  # Local Elastic Package Registry (airgap). Version must match the stack.
+  # Upstream image: docker.elastic.co/package-registry/distribution:${STACK_VERSION}
+  # (No Iron Bank EPR image was available at time of writing; swap EPR_IMAGE if one exists.)
+  package-registry:
+    image: ${EPR_IMAGE}
+    container_name: elastic-package-registry
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: "1.0"
+    logging:
+      driver: journald
+      options:
+        tag: "elastic-epr"
+    # no host port publish; Kibana reaches this via http://package-registry:8080 on the docker network
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/health >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    networks: [elastic]
+
+  # Static artifact server (Iron Bank nginx) for agent binaries and Elastic Defend artifacts.
+  # Populate ./artifacts/downloads and ./artifacts/endpoint-artifacts using airgap/mirror-artifacts.sh.
+  artifacts-web:
+    image: ${NGINX_IMAGE}
+    container_name: elastic-artifacts
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: "1.0"
+    logging:
+      driver: journald
+      options:
+        tag: "elastic-artifacts"
+    volumes:
+      - /opt/elastic-stack/artifacts/downloads:/usr/share/nginx/html/downloads:ro,z
+      - /opt/elastic-stack/artifacts/endpoint-artifacts:/usr/share/nginx/html/endpoint-artifacts:ro,z
+      - /opt/elastic-stack/artifacts/nginx/artifacts.conf:/etc/nginx/conf.d/default.conf:ro,z
+    ports: ["${ARTIFACTS_PORT:-9080}:8080"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/health >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    networks: [elastic]
+YAML
+fi
+
+# Optional Nginx Proxy Manager (NOT Iron Bank / NOT FIPS). Off by default.
+# Useful for managing TLS for non-Elastic sites on the same host.
+if [[ "${WITH_NPM}" == "true" ]]; then
+  log "NOTE: nginx-proxy-manager is NOT an Iron Bank image and is NOT FIPS-validated. Use only where policy allows."
+  mkdir -p "$STACK_DIR"/npm/{data,letsencrypt}
+  cat >> "$STACK_DIR/compose.yaml" <<'YAML'
+
+  # Optional: Nginx Proxy Manager for non-Elastic sites (NOT Iron Bank / NOT FIPS).
+  npm:
+    image: ${NPM_IMAGE}
+    container_name: nginx-proxy-manager
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "81:81"
+    volumes:
+      - /opt/elastic-stack/npm/data:/data:Z
+      - /opt/elastic-stack/npm/letsencrypt:/etc/letsencrypt:Z
+    logging:
+      driver: journald
+      options:
+        tag: "npm"
+    networks: [elastic]
+YAML
+fi
+
+cat >> "$STACK_DIR/compose.yaml" <<'YAML'
 
 networks:
   elastic:
     driver: bridge
 YAML
+
 
 # ---------- start script ----------
 cat > "$STACK_DIR/start-stack.sh" <<'SCRIPT'
@@ -478,6 +801,26 @@ case "${1:-up}" in
     done
 
     normalize_certs
+
+    # Bring up airgap support services if present in compose
+    if [ "${AIRGAP:-false}" = "true" ]; then
+      $COMPOSE up -d package-registry artifacts-web || true
+      echo "Waiting for package-registry..."
+      for i in $(seq 1 60); do
+        if curl -sf http://localhost:${EPR_PORT:-8081}/health >/dev/null 2>&1; then echo "Package registry is up."; break; fi
+        sleep 2
+      done
+      echo "Waiting for artifacts web server..."
+      for i in $(seq 1 30); do
+        if curl -sf http://localhost:${ARTIFACTS_PORT:-9080}/health >/dev/null 2>&1; then echo "Artifacts web server is up."; break; fi
+        sleep 2
+      done
+    fi
+    # Optional NPM (if service exists in compose)
+    if $COMPOSE config --services 2>/dev/null | grep -qx npm; then
+      $COMPOSE up -d npm || true
+    fi
+
     $COMPOSE up -d es01; wait_es
 
     echo "Setting kibana_system password..."
@@ -513,6 +856,20 @@ case "${1:-up}" in
       echo "Fleet service token created."
     fi
 
+    # Configure local agent binary download source for airgap (serves /downloads/ from artifacts-web)
+    if [ "${AIRGAP:-false}" = "true" ]; then
+      ARTIFACTS_BASE_URL="http://${HOST_NAME}:${ARTIFACTS_PORT:-9080}/downloads/"
+      echo "Configuring Fleet agent binary download source -> ${ARTIFACTS_BASE_URL}"
+      # Create (or update) a download source pointing at the local artifact mirror.
+      fleet_api POST "$KBN/api/fleet/agent_download_sources" /tmp/fleet-dl.json "{\"item\":{\"id\":\"local-airgap\",\"name\":\"Local Airgap Artifacts\",\"host\":\"${ARTIFACTS_BASE_URL}\",\"is_default\":true}}" || true
+      fleet_api PUT  "$KBN/api/fleet/agent_download_sources/local-airgap" /tmp/fleet-dl2.json "{\"item\":{\"name\":\"Local Airgap Artifacts\",\"host\":\"${ARTIFACTS_BASE_URL}\",\"is_default\":true}}" || true
+      # Also ensure default output points at our ES (idempotent)
+      fleet_api PUT "$KBN/api/fleet/outputs/fleet-default-output" /tmp/fleet-output2.json "{\"name\":\"default\",\"type\":\"elasticsearch\",\"hosts\":[\"https://${HOST_NAME}:9200\"],\"is_default\":true,\"is_default_monitoring\":true,\"ca_trusted_fingerprint\":\"$FP\"}"
+      echo "Fleet agent download source configured (local-airgap)."
+      echo "NOTE: Populate ${STACK_DIR}/artifacts/downloads/ and ${STACK_DIR}/artifacts/endpoint-artifacts/ using airgap/mirror-artifacts.sh on a connected machine."
+      echo "NOTE: For Elastic Defend, set each policy's advanced artifact base URL to http://${HOST_NAME}:${ARTIFACTS_PORT:-9080}/endpoint-artifacts/ (per OS) in the integration policy."
+    fi
+
     $COMPOSE up -d fleet-server
     echo "Waiting for Fleet Server..."
     for i in $(seq 1 150); do
@@ -520,6 +877,22 @@ case "${1:-up}" in
       if echo "$s" | grep -q 'HEALTHY'; then echo "Fleet Server healthy."; echo "$s"; break; fi
       sleep 5
     done
+
+    # Apply license if staged (idempotent). Safe to re-run.
+    if [ -f "$STACK_DIR/license.json" ]; then
+      echo "Applying Elastic license from $STACK_DIR/license.json ..."
+      LIC_HTTP=$(curl -sS --cacert /opt/elastic-stack/certs/ca/ca.crt -o /tmp/license-apply.json -w '%{http_code}' \
+        -u "elastic:${ELASTIC_PASSWORD}" -X PUT "https://localhost:9200/_license?acknowledge=true" \
+        -H 'Content-Type: application/json' --data-binary @"$STACK_DIR/license.json" 2>/dev/null || echo 000)
+      if [ "$LIC_HTTP" = "200" ]; then
+        echo "License applied."
+        curl -sS --cacert /opt/elastic-stack/certs/ca/ca.crt -u "elastic:${ELASTIC_PASSWORD}" "https://localhost:9200/_license" 2>/dev/null \
+          | python3 -c "import sys,json; d=json.load(sys.stdin)['license']; print('  type={} status={} expiry={}'.format(d.get('type'),d.get('status'),d.get('expiry_date_in_millis')))" 2>/dev/null || true
+      else
+        echo "WARN: License apply failed (HTTP $LIC_HTTP); see /tmp/license-apply.json" >&2
+      fi
+    fi
+
     $COMPOSE ps
     ;;
   down) $COMPOSE down ;;

@@ -1,0 +1,15 @@
+# Never commit plaintext licenses or secrets
+*.json
+!container-images/readme.txt
+license/*.json
+license/*.lic
+.env
+.fleet-token
+
+# Large image tarballs (distribute out-of-band)
+container-images/*.tar
+container-images/*.tar.gz
+container-images/*.tgz
+
+# Local artifacts mirror (huge)
+artifacts/
