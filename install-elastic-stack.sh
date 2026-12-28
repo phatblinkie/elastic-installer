@@ -1,12 +1,19 @@
 #!/bin/bash
 set -euo pipefail
-INSTALLER_VERSION="1.1.1"
+INSTALLER_VERSION="1.2.1"
 
 STACK_VERSION="${STACK_VERSION:-9.5.6}"
-STACK_DIR="${STACK_DIR:-/opt/elastic-stack}"
+STACK_DIR="${STACK_DIR:-}"
 RPM_DIR="${RPM_DIR:-/opt/elastic-installer/rpms}"
 IMAGE_DIR="${IMAGE_DIR:-/opt/elastic-installer/container-images}"
-TMPDIR_BASE="${TMPDIR_BASE:-${STACK_DIR}/tmp}"   # podman load temp dir (needs space for large tars); override with --tmpdir
+TMPDIR_BASE="${TMPDIR_BASE:-}"   # podman load temp dir (needs space for large tars); override with --tmpdir
+
+# Secondary-disk storage (recommended: /var is often too small for container images/layers)
+# Defaults are hard-coded for this deployment; override with --data-disk/--data-mount/--skip-disk-setup.
+DATA_DISK="${DATA_DISK:-/dev/sdb}"          # block device to partition+format+mount
+DATA_MOUNT="${DATA_MOUNT:-/mnt/elastic}"
+SETUP_DISK=false
+SKIP_DISK_SETUP=false
 
 # Canonical image names match Iron Bank provenance.
 ES_IMAGE="registry1.dso.mil/ironbank/elastic/elasticsearch/elasticsearch:${STACK_VERSION}"
@@ -63,6 +70,11 @@ while [[ $# -gt 0 ]]; do
     --artifacts-dir) ARTIFACTS_DIR="$2"; shift 2 ;;
     --with-npm) WITH_NPM=true; shift ;;
     --npm-image) NPM_IMAGE="$2"; shift 2 ;;
+    --data-disk) DATA_DISK="$2"; SETUP_DISK=true; shift 2 ;;
+    --data-mount) DATA_MOUNT="$2"; shift 2 ;;
+    --setup-disk) SETUP_DISK=true; shift ;;
+    --skip-disk-setup) SKIP_DISK_SETUP=true; shift ;;
+    --stack-dir) STACK_DIR="$2"; shift 2 ;;
     --version) STACK_VERSION="$2"; ES_IMAGE="registry1.dso.mil/ironbank/elastic/elasticsearch/elasticsearch:${STACK_VERSION}"; KIBANA_IMAGE="registry1.dso.mil/ironbank/elastic/kibana/kibana:${STACK_VERSION}"; AGENT_IMAGE="registry1.dso.mil/ironbank/elastic/beats/elastic-agent:${STACK_VERSION}"; ES_IMAGE_LEGACY="docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}"; KIBANA_IMAGE_LEGACY="docker.elastic.co/kibana/kibana:${STACK_VERSION}"; AGENT_IMAGE_LEGACY="docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}"; AGENT_IMAGE_LEGACY2="docker.elastic.co/beats/elastic-agent:${STACK_VERSION}"; EPR_IMAGE="docker.elastic.co/package-registry/distribution:${STACK_VERSION}"; EPR_IMAGE_FIPS="docker.elastic.co/package-registry/distribution:${STACK_VERSION}-fips"; shift 2 ;;
     --image-dir) IMAGE_DIR="$2"; shift 2 ;;
     --tmpdir) TMPDIR_BASE="$2"; shift 2 ;;
@@ -75,10 +87,170 @@ while [[ $# -gt 0 ]]; do
     --kibana-key) EXTERNAL_KIBANA_KEY="$2"; shift 2 ;;
     --fleet-cert) EXTERNAL_FLEET_CERT="$2"; shift 2 ;;
     --fleet-key) EXTERNAL_FLEET_KEY="$2"; shift 2 ;;
-    -h|--help) sed -n '1,60p' "$0"; exit 0 ;;
+    -h|--help) sed -n '1,80p' "$0"; exit 0 ;;
     *) die "Unknown arg: $1" ;;
   esac
 done
+
+# Auto-enable secondary-disk setup when the default/selected disk is present.
+if [[ "$SKIP_DISK_SETUP" != "true" && "$SETUP_DISK" != "true" && -n "$DATA_DISK" && -b "$DATA_DISK" ]]; then
+  SETUP_DISK=true
+fi
+
+# Resolve STACK_DIR default. Prefer /mnt/elastic when mounted (or being set up) to keep
+# large container/stack data off the OS /var partition.
+if [[ -z "$STACK_DIR" ]]; then
+  if mountpoint -q "$DATA_MOUNT" 2>/dev/null || [[ "$SETUP_DISK" == "true" ]]; then
+    STACK_DIR="${DATA_MOUNT}/elastic-stack"
+  elif [[ -d /opt/elastic-stack && ! -L /opt/elastic-stack ]]; then
+    STACK_DIR="/opt/elastic-stack"   # preserve existing install
+  else
+    STACK_DIR="/opt/elastic-stack"
+  fi
+fi
+[[ -n "$TMPDIR_BASE" ]] || TMPDIR_BASE="${STACK_DIR}/tmp"
+
+
+# ---------- secondary disk / storage setup ----------
+# Moves podman container storage and the Elastic stack onto a dedicated disk mounted at DATA_MOUNT.
+# This avoids filling the OS /var partition with large images (EPR, etc.).
+
+setup_data_disk() {
+  local disk="$DATA_DISK" mount="$DATA_MOUNT"
+  [[ -n "$disk" ]] || die "--data-disk is required (e.g. --data-disk /dev/sdb)"
+  [[ -b "$disk" ]] || die "Data disk not found or not a block device: $disk"
+  command -v parted >/dev/null 2>&1 || die "parted is required (dnf install -y parted)"
+  command -v mkfs.xfs >/dev/null 2>&1 || die "mkfs.xfs is required (xfsprogs)"
+
+  # Safety: refuse to touch the OS disk.
+  local root_src root_disk
+  root_src=$(findmnt -no SOURCE / | sed 's/\[.*\]//')
+  root_disk=$(lsblk -no PKNAME "$root_src" 2>/dev/null | head -1 || true)
+  root_disk="${root_disk:+/dev/${root_disk}}"
+  if [[ "$disk" == "$root_disk" || "$disk" == "$root_src" ]]; then
+    die "Refusing to use OS/root disk ($disk)"
+  fi
+
+  # Safety: refuse if any partition on the disk is mounted somewhere unexpected.
+  local mounted_pts
+  mounted_pts=$(lsblk -no MOUNTPOINT "$disk" 2>/dev/null | grep -v '^$' || true)
+  if [[ -n "$mounted_pts" ]]; then
+    if echo "$mounted_pts" | grep -qx "$mount"; then
+      log "Data disk $disk already mounted at $mount; ensuring storage config..."
+    else
+      die "Disk $disk has mounted partitions ($mounted_pts); unmount them or choose a different disk"
+    fi
+  fi
+
+  log "Setting up data disk $disk mounted at $mount"
+  local part="${disk}1"
+  if [[ ! -b "$part" ]]; then
+    log "Partitioning $disk (GPT, single partition)..."
+    parted -s "$disk" mklabel gpt
+    parted -s "$disk" mkpart primary xfs 1MiB 100%
+    parted -s "$disk" set 1 lvm off 2>/dev/null || true
+    udevadm settle 2>/dev/null || sleep 2
+    part="${disk}1"
+    [[ -b "$part" ]] || part="${disk}p1"
+    [[ -b "$part" ]] || die "Expected partition not found after partitioning ($disk)"
+  else
+    log "Using existing partition $part"
+  fi
+
+  if ! blkid "$part" 2>/dev/null | grep -q 'TYPE='; then
+    log "Formatting $part as xfs (label=elastic-data)..."
+    mkfs.xfs -L elastic-data "$part"
+  else
+    log "Partition $part already has a filesystem; not reformatting."
+  fi
+
+  mkdir -p "$mount"
+  local uuid
+  uuid=$(blkid -s UUID -o value "$part")
+  [[ -n "$uuid" ]] || die "Could not read UUID for $part"
+  if ! grep -q "$uuid" /etc/fstab; then
+    echo "UUID=${uuid}  ${mount}  xfs  defaults,nofail  0 2" >> /etc/fstab
+    log "Added $mount to /etc/fstab (UUID=$uuid)"
+  fi
+  if ! mountpoint -q "$mount"; then
+    mount "$mount"
+  fi
+  mountpoint -q "$mount" || die "$mount is not mounted"
+
+  # Prepare directories.
+  mkdir -p "$mount/containers/storage" "$mount/containers/runroot" "$mount/elastic-stack" "$mount/tmp"
+  chmod 700 "$mount/elastic-stack" "$mount/tmp"
+  # Podman runroot is normally /run/containers/storage (tmpfs) — keep it there unless overridden.
+  # We store graphroot on the data disk.
+  mkdir -p /etc/containers/storage.conf.d
+  cat > /etc/containers/storage.conf.d/99-elastic-storage.conf <<CONF
+[storage]
+driver = "overlay"
+graphroot = "${mount}/containers/storage"
+runroot = "/run/containers/storage"
+CONF
+  log "Configured podman graphroot -> ${mount}/containers/storage"
+
+  # Apply new storage config.
+  if command -v podman >/dev/null 2>&1; then
+    podman system migrate >/dev/null 2>&1 || true
+  fi
+
+  # Migrate existing podman data if present and target is empty.
+  local old="/var/lib/containers/storage"
+  if [[ -d "$old" ]] && [[ "$(ls -A "$old" 2>/dev/null)" ]] && [[ ! "$(ls -A "${mount}/containers/storage" 2>/dev/null)" ]]; then
+    # Stop running containers to avoid inconsistent copy.
+    if command -v podman >/dev/null 2>&1 && [[ -n "$(podman ps -q 2>/dev/null)" ]]; then
+      log "Stopping running containers before storage migration..."
+      podman stop -a >/dev/null 2>&1 || true
+    fi
+    log "Migrating existing podman storage from $old to ${mount}/containers/storage (this may take a while)..."
+    if command -v rsync >/dev/null 2>&1; then
+      rsync -aHAX --numeric-ids "$old"/ "${mount}/containers/storage"/
+    else
+      cp -a "$old"/. "${mount}/containers/storage"/
+    fi
+    log "Migration complete. Old data left at $old (remove manually after verifying)."
+  fi
+
+  # SELinux contexts for the new locations.
+  if command -v semanage >/dev/null; then
+    semanage fcontext -a -e /var/lib/containers "${mount}/containers" 2>/dev/null || \
+      semanage fcontext -m -e /var/lib/containers "${mount}/containers" 2>/dev/null || true
+    semanage fcontext -a -t container_file_t "${mount}/elastic-stack(/.*)?" 2>/dev/null || \
+      semanage fcontext -m -t container_file_t "${mount}/elastic-stack(/.*)?" 2>/dev/null || true
+    restorecon -R "$mount/containers" "$mount/elastic-stack" >/dev/null 2>&1 || true
+  fi
+
+  # fapolicyd: allow execution/reads under the new container storage.
+  if [ -d /etc/fapolicyd/rules.d ]; then
+    local fap=/etc/fapolicyd/rules.d/15-podman-containers.rules
+    if [[ -f "$fap" ]] && ! grep -q "$mount/containers" "$fap"; then
+      printf 'allow perm=any all : dir=%s/containers/\n' "$mount" >> "$fap"
+      fagenrules --load || true
+      systemctl restart fapolicyd || true
+    fi
+  fi
+
+  # Migrate existing Elastic stack dir to the data disk (keeps a compat symlink).
+  for old_stack in /opt/elastic-stack /opt/elastic; do
+    if [[ -d "$old_stack" && ! -L "$old_stack" && "$old_stack" != "${mount}/elastic-stack" ]]; then
+      if [[ -z "$(ls -A "${mount}/elastic-stack" 2>/dev/null)" ]]; then
+        log "Migrating $old_stack -> ${mount}/elastic-stack ..."
+        if command -v rsync >/dev/null 2>&1; then
+          rsync -aHAX "$old_stack"/ "${mount}/elastic-stack"/
+        else
+          cp -a "$old_stack"/. "${mount}/elastic-stack"/
+        fi
+      fi
+      mv "$old_stack" "${old_stack}.pre-migrate"
+      ln -s "${mount}/elastic-stack" "$old_stack"
+      log "Symlinked $old_stack -> ${mount}/elastic-stack (old dir at ${old_stack}.pre-migrate)"
+    fi
+  done
+
+  log "Data disk ready: mount=$mount graphroot=${mount}/containers/storage stack=${mount}/elastic-stack"
+}
 
 # ---------- license helpers ----------
 # Decrypts an openssl-encrypted license bundle to stdout.
@@ -172,6 +344,66 @@ fi
 
 log "Installer v${INSTALLER_VERSION} | Stack ${STACK_VERSION} | IP=${HOST_IP} HOST=${HOST_NAME}"
 
+# ---------- data disk (optional but recommended) ----------
+if [[ "$SETUP_DISK" == "true" && "$SKIP_DISK_SETUP" != "true" ]]; then
+  setup_data_disk
+fi
+# If the data mount exists, ensure podman storage is pointed at it (idempotent).
+if mountpoint -q "$DATA_MOUNT" 2>/dev/null && [[ ! -f /etc/containers/storage.conf.d/99-elastic-storage.conf ]]; then
+  log "Data mount $DATA_MOUNT detected; configuring podman storage on it..."
+  mkdir -p "$DATA_MOUNT/containers/storage" "$DATA_MOUNT/elastic-stack" "$DATA_MOUNT/tmp"
+  chmod 700 "$DATA_MOUNT/elastic-stack" "$DATA_MOUNT/tmp" 2>/dev/null || true
+  mkdir -p /etc/containers/storage.conf.d
+  cat > /etc/containers/storage.conf.d/99-elastic-storage.conf <<CONF
+[storage]
+driver = "overlay"
+graphroot = "${DATA_MOUNT}/containers/storage"
+runroot = "/run/containers/storage"
+CONF
+  if command -v podman >/dev/null 2>&1 && [[ -n "$(podman ps -q 2>/dev/null)" ]]; then
+    log "Stopping running containers before storage migration..."
+    podman stop -a >/dev/null 2>&1 || true
+  fi
+  if command -v podman >/dev/null 2>&1; then podman system migrate >/dev/null 2>&1 || true; fi
+  # Migrate existing podman storage if target is empty.
+  if [[ -d /var/lib/containers/storage ]] && [[ "$(ls -A /var/lib/containers/storage 2>/dev/null)" ]] && [[ ! "$(ls -A "${DATA_MOUNT}/containers/storage" 2>/dev/null)" ]]; then
+    log "Migrating existing podman storage to ${DATA_MOUNT}/containers/storage..."
+    if command -v rsync >/dev/null 2>&1; then
+      rsync -aHAX --numeric-ids /var/lib/containers/storage/ "${DATA_MOUNT}/containers/storage"/
+    else
+      cp -a /var/lib/containers/storage/. "${DATA_MOUNT}/containers/storage"/
+    fi
+    log "Podman storage migration complete (old data left at /var/lib/containers/storage)."
+  fi
+  # Migrate existing stack dir to data mount (keep compat symlink).
+  for old_stack in /opt/elastic-stack /opt/elastic; do
+    if [[ -d "$old_stack" && ! -L "$old_stack" && "$old_stack" != "${DATA_MOUNT}/elastic-stack" ]]; then
+      if [[ -z "$(ls -A "${DATA_MOUNT}/elastic-stack" 2>/dev/null)" ]]; then
+        log "Migrating $old_stack -> ${DATA_MOUNT}/elastic-stack ..."
+        if command -v rsync >/dev/null 2>&1; then rsync -aHAX "$old_stack"/ "${DATA_MOUNT}/elastic-stack"/; else cp -a "$old_stack"/. "${DATA_MOUNT}/elastic-stack"/; fi
+      fi
+      mv "$old_stack" "${old_stack}.pre-migrate"
+      ln -s "${DATA_MOUNT}/elastic-stack" "$old_stack"
+      log "Symlinked $old_stack -> ${DATA_MOUNT}/elastic-stack (old at ${old_stack}.pre-migrate)"
+    fi
+  done
+  if command -v semanage >/dev/null; then
+    semanage fcontext -a -e /var/lib/containers "${DATA_MOUNT}/containers" 2>/dev/null || semanage fcontext -m -e /var/lib/containers "${DATA_MOUNT}/containers" 2>/dev/null || true
+    semanage fcontext -a -t container_file_t "${DATA_MOUNT}/elastic-stack(/.*)?" 2>/dev/null || semanage fcontext -m -t container_file_t "${DATA_MOUNT}/elastic-stack(/.*)?" 2>/dev/null || true
+    restorecon -R "${DATA_MOUNT}/containers" "${DATA_MOUNT}/elastic-stack" >/dev/null 2>&1 || true
+  fi
+fi
+# Ensure data-mount fapolicyd rule exists when mount is active.
+if mountpoint -q "$DATA_MOUNT" 2>/dev/null && [ -d /etc/fapolicyd/rules.d ]; then
+  fap=/etc/fapolicyd/rules.d/15-podman-containers.rules
+  if [[ -f "$fap" ]] && ! grep -q "$DATA_MOUNT/containers" "$fap"; then
+    printf 'allow perm=any all : dir=%s/containers/\n' "$DATA_MOUNT" >> "$fap"
+    fagenrules --load || true
+    systemctl restart fapolicyd || true
+  fi
+fi
+
+
 if compgen -G "$RPM_DIR/*.rpm" > /dev/null; then
   log "Installing RPMs from $RPM_DIR..."
   dnf install -y --disablerepo='*' "$RPM_DIR"/*.rpm
@@ -201,6 +433,10 @@ allow perm=any all : dir=/var/tmp/containers/
 allow perm=any all : dir=/var/lib/cni/
 allow perm=any all : dir=/run/netns/
 RULES
+  # If using a secondary data disk, allow its container storage path too.
+  if mountpoint -q "$DATA_MOUNT" 2>/dev/null || [[ "$SETUP_DISK" == "true" ]]; then
+    printf 'allow perm=any all : dir=%s/containers/\n' "$DATA_MOUNT" >> /etc/fapolicyd/rules.d/15-podman-containers.rules
+  fi
   chown root:fapolicyd /etc/fapolicyd/rules.d/15-podman-containers.rules
   chmod 644 /etc/fapolicyd/rules.d/15-podman-containers.rules
   fagenrules --load
@@ -737,6 +973,10 @@ networks:
     driver: bridge
 YAML
 
+# Ensure compose paths match the actual STACK_DIR (supports /mnt/elastic layouts).
+sed -i "s|/opt/elastic-stack|${STACK_DIR}|g" "$STACK_DIR/compose.yaml"
+
+
 
 # ---------- start script ----------
 cat > "$STACK_DIR/start-stack.sh" <<'SCRIPT'
@@ -900,6 +1140,8 @@ case "${1:-up}" in
   *) echo "Usage: $0 {up|down|status}"; exit 1 ;;
 esac
 SCRIPT
+# Ensure start script paths match the actual STACK_DIR.
+sed -i "s|/opt/elastic-stack|${STACK_DIR}|g" "$STACK_DIR/start-stack.sh"
 chmod 700 "$STACK_DIR/start-stack.sh"
 
 # ---------- systemd ----------

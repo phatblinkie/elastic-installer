@@ -43,7 +43,7 @@ Extract:
 
 ```bash
 sudo tar -C / -xzf elastic-stack-airgap-9.5.6.tar.gz
-sudo /root/install-elastic-stack.sh
+sudo /opt/elastic-installer/install-elastic-stack.sh
 ```
 
 ---
@@ -67,8 +67,12 @@ The installer also configures:
 ## 3. Quick start
 
 ```bash
-sudo /root/install-elastic-stack.sh
+sudo /opt/elastic-installer/install-elastic-stack.sh
 ```
+
+By default the installer uses `/dev/sdb` as a secondary data disk mounted at `/mnt/elastic` (auto-partitioned/formatted/mounted if needed) and stores podman images/container data + the Elastic stack there. This avoids filling `/var`.
+
+Overrides (usually not needed): `--data-disk /dev/sdX`, `--data-mount /mnt/elastic`, `--skip-disk-setup`.
 
 You are prompted for:
 
@@ -78,19 +82,20 @@ You are prompted for:
 
 The installer then:
 
-1. Installs RPMs from `RPM_DIR` (offline) if present.
-2. Configures fapolicyd, sysctl, firewalld, directories, SELinux contexts.
-3. Loads images from `IMAGE_DIR` tar.gz files (or pulls if missing).
-4. Creates/preserves `/opt/elastic-stack/.env`.
-5. Generates or installs TLS certs.
-6. Starts the stack in order: setup (certs) → ES → Kibana → Fleet bootstrap → Fleet Server.
+1. (Optional) Sets up the secondary data disk and moves podman/stack data onto it.
+2. Installs RPMs from `RPM_DIR` (offline) if present.
+3. Configures fapolicyd, sysctl, firewalld, directories, SELinux contexts.
+4. Loads images from `IMAGE_DIR` tar.gz files (or pulls if missing). Uses `TMPDIR_BASE` (default `${STACK_DIR}/tmp`) for large `podman load` temp files.
+5. Creates/preserves `${STACK_DIR}/.env`.
+6. Generates or installs TLS certs.
+7. Starts the stack in order: setup (certs) → ES → Kibana → Fleet bootstrap → Fleet Server.
 
 When done it prints the Kibana URL, `elastic` password, CA path, and image directory.
 
 ### Re-running
 
 Re-running the installer is safe:
-- `/opt/elastic-stack/.env` is **preserved** unless you supply a new `elastic` password.
+- `${STACK_DIR}/.env` is **preserved** unless you supply a new `elastic` password.
 - Compose and start scripts are regenerated from the installer.
 - Existing certs are reused unless you supply external certs.
 
@@ -98,16 +103,43 @@ Re-running the installer is safe:
 
 ```
 --version <x.y.z>     Stack version (default 9.5.6)
---rpm-dir <dir>       RPM directory (default /root/rpms)
---image-dir <dir>     Image archive directory (default /root/container-images)
+--rpm-dir <dir>       RPM directory (default /opt/elastic-installer/rpms)
+--image-dir <dir>     Image archive directory (default /opt/elastic-installer/container-images)
+--stack-dir <dir>     Stack directory (default /mnt/elastic/elastic-stack when data mount is used, else /opt/elastic-stack)
+--tmpdir <dir>        Temp dir for podman load/save (default ${STACK_DIR}/tmp)
+--data-disk <dev>     Partition+format+mount a secondary disk (e.g. /dev/sdb) and use it for container/stack data
+--data-mount <path>   Data mount point (default /mnt/elastic)
+--setup-disk          Configure podman storage/migrate to an already-mounted data disk (no partition/format)
+--skip-disk-setup     Skip disk/storage setup even if --data-disk is passed
 --certs-dir <dir>     Use externally supplied certificates (see TLS section)
 --ca-cert <file>      External CA (single-file override)
 --es-cert/--es-key    Elasticsearch cert/key
 --kibana-cert/--kibana-key
 --fleet-cert/--fleet-key
+--license <file>      Apply Elastic license JSON after install
+--license-enc <file>  Apply encrypted license bundle (prompts for passphrase, or set LICENSE_PASS)
+--license-pass <pw>   Passphrase for --license-enc (prefer LICENSE_PASS env to avoid shell history)
+--apply-license <file>          Apply license to an existing install and exit
+--apply-license-enc <file>      Apply encrypted license to an existing install and exit
+--airgap              Enable airgapped Elastic Defend (local EPR + artifact server); implies --skip-pull
+--artifacts-dir <dir> Mirrored artifacts dir for --airgap (default ${STACK_DIR}/artifacts)
+--artifacts-port <n>  Artifact server port (default 9080)
+--epr-image <img>     Local EPR image (default docker.elastic.co/package-registry/distribution:<version>)
+--nginx-image <img>   Artifact server image (default Iron Bank nginx)
+--with-npm            Also deploy Nginx Proxy Manager (NOT Iron Bank / NOT FIPS; off by default)
 --up | --down | --status   Operate an existing install without reinstalling
 -h | --help
 ```
+
+### Secondary disk layout
+
+Use this when `/var` is too small for container images/layers (the EPR image is large).
+
+- `--data-disk /dev/sdX` partitions the disk (GPT + single XFS partition), formats it (label `elastic-data`), mounts it at `--data-mount` (default `/mnt/elastic`), and adds an `/etc/fstab` entry by UUID.
+- Podman container storage is moved to `${DATA_MOUNT}/containers/storage` via `/etc/containers/storage.conf.d/99-elastic-storage.conf` (graphroot). Existing `/var/lib/containers/storage` is copied when the new location is empty.
+- The Elastic stack is placed at `${DATA_MOUNT}/elastic-stack` (default `/mnt/elastic/elastic-stack`). An existing `/opt/elastic-stack` (or `/opt/elastic`) is migrated and replaced with a compatibility symlink.
+- SELinux file contexts and the fapolicyd rule are updated for the new container storage path.
+- **Safety:** the installer refuses to partition the OS/root disk or a disk with mounted partitions. It stops running containers before a storage migration. Re-run is idempotent; it will not reformat an already-formatted partition.
 
 ---
 
@@ -143,7 +175,7 @@ the FQDN/IP.
 Use either a directory or individual files. Individual flags override directory entries.
 
 ```bash
-sudo /root/install-elastic-stack.sh --certs-dir /root/external-certs
+sudo /opt/elastic-installer/install-elastic-stack.sh --certs-dir /root/external-certs
 ```
 
 Expected layout:
@@ -166,7 +198,7 @@ external-certs/
 or explicitly:
 
 ```bash
-sudo /root/install-elastic-stack.sh \
+sudo /opt/elastic-installer/install-elastic-stack.sh \
   --ca-cert /root/certs/ca.crt \
   --es-cert /root/certs/es01.crt --es-key /root/certs/es01.key \
   --kibana-cert /root/certs/kibana.crt --kibana-key /root/certs/kibana.key \
@@ -212,7 +244,7 @@ Operations:
 ```bash
 sudo /opt/elastic-stack/start-stack.sh up|down|status
 # or
-sudo /root/install-elastic-stack.sh --up|--down|--status
+sudo /opt/elastic-installer/install-elastic-stack.sh --up|--down|--status
 sudo systemctl status elastic-stack
 sudo podman logs -f es01
 sudo podman logs -f kibana
@@ -269,7 +301,7 @@ podman save docker.elastic.co/kibana/kibana:9.5.6 | gzip > kibana-9.5.6.tar.gz
 podman save docker.elastic.co/elastic-agent/elastic-agent:9.5.6 | gzip > elastic-agent-9.5.6.tar.gz
 ```
 
-- RPMs are installed with `dnf install -y --disablerepo='*' /root/rpms/*.rpm`.
+- RPMs are installed with `dnf install -y --disablerepo='*' /opt/elastic-installer/rpms/*.rpm`.
 - The installer does not need internet access when the image archives and RPMs are present.
 
 ---
@@ -288,7 +320,7 @@ podman save docker.elastic.co/elastic-agent/elastic-agent:9.5.6 | gzip > elastic
 ```bash
 sudo /opt/elastic-stack/start-stack.sh down
 sudo rm -rf /opt/elastic-stack/certs/*
-sudo /root/install-elastic-stack.sh
+sudo /opt/elastic-installer/install-elastic-stack.sh
 ```
 
 **Agent: `x509: certificate signed by unknown authority`**
