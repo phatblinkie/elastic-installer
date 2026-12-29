@@ -59,7 +59,7 @@ sudo /opt/elastic-installer/install-elastic-stack.sh
 The installer also configures:
 - `vm.max_map_count=262144`
 - fapolicyd allow rules for Podman/crun and container storage
-- SELinux file contexts (`container_file_t`) for `/opt/elastic-stack`
+- SELinux file contexts (`container_file_t` on container data dirs, `var_t` on stack dir, `mnt_t` on mountpoint root, `bin_t` on `start-stack.sh` so systemd can execute it)
 - a systemd unit `elastic-stack.service` (enabled, `Type=oneshot`, `RemainAfterExit=yes`)
 
 ---
@@ -70,15 +70,19 @@ The installer also configures:
 sudo /opt/elastic-installer/install-elastic-stack.sh
 ```
 
-By default the installer uses `/dev/sdb` as a secondary data disk mounted at `/mnt/elastic` (auto-partitioned/formatted/mounted if needed) and stores podman images/container data + the Elastic stack there. This avoids filling `/var`.
+By default the installer stores podman images/container data + the Elastic stack on a secondary disk mounted at `/mnt/elastic` (`${DATA_MOUNT}/elastic-stack` and `${DATA_MOUNT}/containers/storage`). This avoids filling `/var`.
+- If `/mnt/elastic` is **already mounted** (e.g. via `/etc/fstab` UUID), the backing physical disk is detected dynamically and the disk is **never re-partitioned or reformatted**.
+- On first setup (not yet mounted), it auto-picks a non-OS secondary disk (`/dev/sdb`, `/dev/sdc`, …) — it does **not** blindly assume `/dev/sdb`, because device letters can swap across reboots — and explicitly **refuses any disk backing `/`, `/boot`, or `/boot/efi`** (including LVM/device-mapper ancestry).
 
 Overrides (usually not needed): `--data-disk /dev/sdX`, `--data-mount /mnt/elastic`, `--skip-disk-setup`.
 
-You are prompted for:
+Prompts appear **only on an interactive TTY** (`</dev/null` / detached runs never block):
 
-1. **Elastic IP address** (default: first host IP)
-2. **Elastic hostname/FQDN** (default: `hostname -f`) — used in all TLS SANs and external URLs
-3. **`elastic` password** (hidden, confirm; leave blank to generate a random one)
+1. **Elastic IP address** (default: first host IP, or `HOST_IP` from existing `.env`)
+2. **Elastic hostname/FQDN** (default: `hostname -f`, or `HOST_NAME` from existing `.env`) — used in all TLS SANs and external URLs
+3. **`elastic` password** (hidden, confirm; default **`default_PASSWORD_8675309`**; leave blank to accept default)
+
+Non-interactive runs use the defaults above (no prompt reads). Supply `--password <pw>` or `ELASTIC_PASSWORD` to override the default password everywhere.
 
 The installer then:
 
@@ -86,18 +90,29 @@ The installer then:
 2. Installs RPMs from `RPM_DIR` (offline) if present.
 3. Configures fapolicyd, sysctl, firewalld, directories, SELinux contexts.
 4. Loads images from `IMAGE_DIR` tar.gz files (or pulls if missing). Uses `TMPDIR_BASE` (default `${STACK_DIR}/tmp`) for large `podman load` temp files.
-5. Creates/preserves `${STACK_DIR}/.env`.
+5. Writes `${STACK_DIR}/.env` (passwords default to `default_PASSWORD_8675309`; `ENCRYPTION_KEY` preserved across re-runs). ES heap is auto-sized from host RAM (`ES_HEAP` / `ES_MEM_LIMIT` in `.env`).
 6. Generates or installs TLS certs.
-7. Starts the stack in order: setup (certs) → ES → Kibana → Fleet bootstrap → Fleet Server.
+7. Stages the license (auto-detects `peo-iews-*.json`, `license/license.json`, or decrypts `license/license.enc` using `LICENSE_PASS`, default `default_PASSWORD_8675309`) and starts the stack:
+   airgap support services (EPR + artifacts nginx) → Elasticsearch (with FIPS bootstrap if needed) → Kibana → Fleet bootstrap → Fleet Server.
+8. Writes `/root/README-elastic-stack.md` with endpoints, paths, credentials location, and operations commands.
+
+### Elasticsearch FIPS + license bootstrap
+
+`ES_FIPS` defaults to `true` (`--no-fips` to disable). Elasticsearch refuses FIPS mode under a BASIC license, which can otherwise block master election before a license can be applied via HTTP. When a staged license exists and ES logs show `FIPS mode cannot be used with a [BASIC] license`, `start-stack.sh` automatically:
+1. Temporarily sets `ES_FIPS=false` and starts ES so it elects a master.
+2. Applies the staged license (`PUT /_license?acknowledge=true`) and verifies a FIPS-capable type (`enterprise`/`platinum`/`trial`).
+3. Restores `ES_FIPS=true`, recreates `es01`, and verifies master + license with FIPS enabled.
 
 When done it prints the Kibana URL, `elastic` password, CA path, and image directory.
 
 ### Re-running
 
 Re-running the installer is safe:
-- `${STACK_DIR}/.env` is **preserved** unless you supply a new `elastic` password.
-- Compose and start scripts are regenerated from the installer.
+- `ENCRYPTION_KEY` and `HOST_IP`/`HOST_NAME` are reused from existing `.env` (on non-interactive runs); passwords default to `default_PASSWORD_8675309` and `start-stack.sh` reconciles ES's `elastic` and `kibana_system` passwords via REST to match `.env`.
+- Compose and start scripts are regenerated from the installer (atomic overwrites; running scripts are not edited in place by the installer — deploy new installer versions via `mv`).
 - Existing certs are reused unless you supply external certs.
+- Disk/partition and `podman system migrate` steps are skipped when `/mnt/elastic` is already mounted and podman graphroot already points at `/mnt/elastic/containers/storage` (healthy containers are not stopped).
+- Containers use `restart: unless-stopped`, and `elastic-stack.service` has `RequiresMountsFor` on the stack dir so systemd waits for `/mnt/elastic` after reboot.
 
 ### Options
 
@@ -107,6 +122,7 @@ Re-running the installer is safe:
 --image-dir <dir>     Image archive directory (default /opt/elastic-installer/container-images)
 --stack-dir <dir>     Stack directory (default /mnt/elastic/elastic-stack when data mount is used, else /opt/elastic-stack)
 --tmpdir <dir>        Temp dir for podman load/save (default ${STACK_DIR}/tmp)
+--password <pw>       Password for elastic / kibana_system (default: default_PASSWORD_8675309)
 --data-disk <dev>     Partition+format+mount a secondary disk (e.g. /dev/sdb) and use it for container/stack data
 --data-mount <path>   Data mount point (default /mnt/elastic)
 --setup-disk          Configure podman storage/migrate to an already-mounted data disk (no partition/format)
@@ -118,10 +134,11 @@ Re-running the installer is safe:
 --fleet-cert/--fleet-key
 --license <file>      Apply Elastic license JSON after install
 --license-enc <file>  Apply encrypted license bundle (prompts for passphrase, or set LICENSE_PASS)
---license-pass <pw>   Passphrase for --license-enc (prefer LICENSE_PASS env to avoid shell history)
+--license-pass <pw>   Passphrase for --license-enc (default: LICENSE_PASS env or default_PASSWORD_8675309)
+--fips | --no-fips     Enable/disable Elasticsearch FIPS mode (default enabled; ES_FIPS in .env)
 --apply-license <file>          Apply license to an existing install and exit
 --apply-license-enc <file>      Apply encrypted license to an existing install and exit
---airgap              Enable airgapped Elastic Defend (local EPR + artifact server); implies --skip-pull
+--airgap | --no-airgap Force airgap mode on/off (default: auto-enabled when EPR image or tarball is present)
 --artifacts-dir <dir> Mirrored artifacts dir for --airgap (default ${STACK_DIR}/artifacts)
 --artifacts-port <n>  Artifact server port (default 9080)
 --epr-image <img>     Local EPR image (default docker.elastic.co/package-registry/distribution:<version>)
@@ -139,7 +156,7 @@ Use this when `/var` is too small for container images/layers (the EPR image is 
 - Podman container storage is moved to `${DATA_MOUNT}/containers/storage` via `/etc/containers/storage.conf.d/99-elastic-storage.conf` (graphroot). Existing `/var/lib/containers/storage` is copied when the new location is empty.
 - The Elastic stack is placed at `${DATA_MOUNT}/elastic-stack` (default `/mnt/elastic/elastic-stack`). An existing `/opt/elastic-stack` (or `/opt/elastic`) is migrated and replaced with a compatibility symlink.
 - SELinux file contexts and the fapolicyd rule are updated for the new container storage path.
-- **Safety:** the installer refuses to partition the OS/root disk or a disk with mounted partitions. It stops running containers before a storage migration. Re-run is idempotent; it will not reformat an already-formatted partition.
+- **Safety:** the installer refuses to partition any OS/root disk (tracked through LVM/dm to whole physical disks) or a disk with mounted partitions. Device letters (`sda`/`sdb`) may change across reboots; an already-mounted `/mnt/elastic` is resolved from its mount source and never re-partitioned. Stops containers only when an actual storage migration is required (never on idempotent re-runs).
 
 ---
 
@@ -351,7 +368,7 @@ sudo /opt/elastic-installer/install-elastic-stack.sh
 ## 9. Security notes
 
 - `.env` and `.fleet-token` are root-only (0600). Never share them.
-- The default `elastic` password is generated randomly unless you supply one; store it safely.
+- The default `elastic` (and `kibana_system`) password is **`default_PASSWORD_8675309`** as requested for scripted/unattended calls. Change it in production with `--password` / `ELASTIC_PASSWORD` (or `POST /_security/user/elastic/_password` plus updating `${STACK_DIR}/.env`). Note that `license/license.enc` is also encrypted with `default_PASSWORD_8675309` by default, so anyone with repo access can decrypt it.
 - Kibana/ES/Fleet listen on all interfaces (ports 5601/9200/8220). Restrict them with
   firewalld or put a reverse proxy/access list in front if the host is network-exposed.
 
@@ -368,22 +385,24 @@ sudo ./install-elastic-stack.sh --license /path/to/license.json
 # Apply on an already-installed stack (no reinstall)
 sudo ./install-elastic-stack.sh --apply-license /path/to/license.json
 
-# Use an encrypted license (safe to keep in git) -- prompts for password
+# Use an encrypted license (default passphrase default_PASSWORD_8675309 or LICENSE_PASS)
 sudo ./install-elastic-stack.sh --apply-license-enc license/license.enc
 
-# Non-interactive decrypt
+# Explicit non-interactive decrypt
 sudo ./install-elastic-stack.sh --apply-license-enc license/license.enc --license-pass "$LICENSE_PASS"
 ```
 
 Notes:
+- License lookup order when no `--license*` flag is given: plaintext `peo-iews-*.json` next to the installer → `license/license.json` → auto-detected `license/license.enc` decrypted with `LICENSE_PASS` (default `default_PASSWORD_8675309`).
 - The license JSON is the file downloaded from the Elastic license portal. It is applied with
-  `PUT /_license?acknowledge=true` against the local ES using the CA in `/opt/elastic-stack/certs/ca/ca.crt`.
+  `PUT /_license?acknowledge=true` against the local ES using the CA in `${STACK_DIR}/certs/ca/ca.crt`.
 - During a full install the license is staged to `/opt/elastic-stack/license.json` (root-only, 0600)
   and re-applied automatically on `start-stack.sh up` (idempotent).
 - **Do not commit plaintext licenses.** Use the encrypted bundle instead:
 
 ```bash
-./airgap/encrypt-license.sh /path/to/license.json license/license.enc   # creates AES-256-CBC PBKDF2 bundle
+./airgap/encrypt-license.sh /path/to/license.json license/license.enc
+# Encrypts non-interactively with $LICENSE_PASS (default default_PASSWORD_8675309); pass a 3rd arg or use --prompt to override.
 ```
 
 `license/license.enc` is safe to commit; the plaintext `.json` is ignored by `.gitignore`.
@@ -419,11 +438,15 @@ Copy `container-images/` and `artifacts/` to the airgapped host.
 
 ### Install (airgapped)
 
+Zero-arg airgapped install (when the EPR image/tar and license file are present under `/opt/elastic-installer`):
 ```bash
-sudo ./install-elastic-stack.sh --airgap \
-  --license-enc license/license.enc --license-pass "$LICENSE_PASS" \
-  --artifacts-port 9080
+sudo /opt/elastic-installer/install-elastic-stack.sh
 ```
+Equivalent explicit form:
+```bash
+sudo ./install-elastic-stack.sh --airgap --artifacts-port 9080
+```
+Airgap resource defaults: EPR gets `mem_limit: 4g`, `cpus: "4.0"`, `GOMEMLIMIT=3GiB`; on first boot it indexes ~15,000+ package zips before opening `:8080` and turning healthy. Elasticsearch/Kibana/Fleet startup does **not** block on EPR finishing indexing. The artifacts nginx service mounts a full `nginx.conf` (without Iron Bank's built-in default `server` block) so `http://<HOST>:9080/health` returns `ok`.
 
 This brings up `package-registry` (EPR) and `elastic-artifacts` (nginx) alongside ES/Kibana/Fleet,
 sets Kibana to airgapped mode + local EPR, and configures a Fleet "Local Airgap Artifacts" agent

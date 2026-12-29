@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-INSTALLER_VERSION="1.2.1"
+INSTALLER_VERSION="1.2.8"
+DEFAULT_PASSWORD="${DEFAULT_PASSWORD:-default_PASSWORD_8675309}"
 
 STACK_VERSION="${STACK_VERSION:-9.5.6}"
 STACK_DIR="${STACK_DIR:-}"
@@ -10,10 +11,11 @@ TMPDIR_BASE="${TMPDIR_BASE:-}"   # podman load temp dir (needs space for large t
 
 # Secondary-disk storage (recommended: /var is often too small for container images/layers)
 # Defaults are hard-coded for this deployment; override with --data-disk/--data-mount/--skip-disk-setup.
-DATA_DISK="${DATA_DISK:-/dev/sdb}"          # block device to partition+format+mount
+DATA_DISK="${DATA_DISK:-}"                  # auto-resolved from DATA_MOUNT or non-OS disk (never assume /dev/sdb)
 DATA_MOUNT="${DATA_MOUNT:-/mnt/elastic}"
 SETUP_DISK=false
 SKIP_DISK_SETUP=false
+FORCE_DISK_SETUP=false
 
 # Canonical image names match Iron Bank provenance.
 ES_IMAGE="registry1.dso.mil/ironbank/elastic/elasticsearch/elasticsearch:${STACK_VERSION}"
@@ -25,22 +27,41 @@ KIBANA_IMAGE_LEGACY="docker.elastic.co/kibana/kibana:${STACK_VERSION}"
 AGENT_IMAGE_LEGACY="docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}"
 AGENT_IMAGE_LEGACY2="docker.elastic.co/beats/elastic-agent:${STACK_VERSION}"
 
-# Airgap / Elastic Defend support (opt-in)
-AIRGAP=false
+# Elasticsearch FIPS mode (requires Platinum/Enterprise/Trial license; auto-bootstrapped when license staged)
+ES_FIPS="${ES_FIPS:-true}"
+
+# Airgap / Elastic Defend support (auto-enabled when EPR tarball/image is present)
+AIRGAP="" 
 EPR_IMAGE="docker.elastic.co/package-registry/distribution:${STACK_VERSION}"
 EPR_IMAGE_FIPS="docker.elastic.co/package-registry/distribution:${STACK_VERSION}-fips"
 NGINX_IMAGE="registry1.dso.mil/ironbank/opensource/nginx/nginx:1.31.11"
 ARTIFACTS_PORT="${ARTIFACTS_PORT:-9080}"
 ARTIFACTS_DIR=""          # host dir containing mirrored artifacts (defaults to $STACK_DIR/artifacts)
 
+# CDN fallback registries (tried when tar.gz missing and primary registry unreachable)
+# Elastic public mirror (works for community images without Iron Bank auth).
+ES_CDN_IMAGE="docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}"
+KIBANA_CDN_IMAGE="docker.elastic.co/kibana/kibana:${STACK_VERSION}"
+AGENT_CDN_IMAGE="docker.elastic.co/elastic-beats/elastic-agent:${STACK_VERSION}"
+NGINX_CDN_IMAGE="docker.io/library/nginx:${NGINX_IMAGE##*:}"
+# Public Docker Hub mirrors for when Elastic registry is also unreachable.
+ES_DOCKERHUB="elasticsearch:${STACK_VERSION}"
+KIBANA_DOCKERHUB="kibana:${STACK_VERSION}"
+AGENT_DOCKERHUB="elastic/elastic-agent:${STACK_VERSION}"
+NGINX_DOCKERHUB="nginx:${NGINX_IMAGE##*:}"
+
 # Optional NPM (NOT Iron Bank / NOT FIPS) -- off by default
 WITH_NPM=false
 NPM_IMAGE="docker.io/jc21/nginx-proxy-manager:2.12.3"
 
+# Passwords default to DEFAULT_PASSWORD for all password-related calls (override with --password or env).
+USER_PASSWORD="${USER_PASSWORD:-${DEFAULT_PASSWORD}}"
+ELASTIC_PASSWORD="${ELASTIC_PASSWORD:-}"
+KIBANA_SYSTEM_PASSWORD="${KIBANA_SYSTEM_PASSWORD:-}"
 # License (plaintext JSON, or an openssl-encrypted bundle for safe repo storage)
 LICENSE_FILE=""
 LICENSE_ENC=""
-LICENSE_PASS="${LICENSE_PASS:-}"
+LICENSE_PASS="${LICENSE_PASS:-${DEFAULT_PASSWORD}}"
 
 CERTS_DIR=""
 EXTERNAL_CA=""
@@ -63,16 +84,20 @@ while [[ $# -gt 0 ]]; do
     --license) LICENSE_FILE="$2"; shift 2 ;;
     --license-enc) LICENSE_ENC="$2"; shift 2 ;;
     --license-pass) LICENSE_PASS="$2"; shift 2 ;;
+    --password) USER_PASSWORD="$2"; ELASTIC_PASSWORD="$2"; KIBANA_SYSTEM_PASSWORD="$2"; shift 2 ;;
     --airgap) AIRGAP=true; shift ;;
+    --no-airgap) AIRGAP=false; shift ;;
+    --fips) ES_FIPS=true; shift ;;
+    --no-fips) ES_FIPS=false; shift ;;
     --epr-image) EPR_IMAGE="$2"; shift 2 ;;
     --nginx-image) NGINX_IMAGE="$2"; shift 2 ;;
     --artifacts-port) ARTIFACTS_PORT="$2"; shift 2 ;;
     --artifacts-dir) ARTIFACTS_DIR="$2"; shift 2 ;;
     --with-npm) WITH_NPM=true; shift ;;
     --npm-image) NPM_IMAGE="$2"; shift 2 ;;
-    --data-disk) DATA_DISK="$2"; SETUP_DISK=true; shift 2 ;;
+    --data-disk) DATA_DISK="$2"; SETUP_DISK=true; FORCE_DISK_SETUP=true; shift 2 ;;
     --data-mount) DATA_MOUNT="$2"; shift 2 ;;
-    --setup-disk) SETUP_DISK=true; shift ;;
+    --setup-disk) SETUP_DISK=true; FORCE_DISK_SETUP=true; shift ;;
     --skip-disk-setup) SKIP_DISK_SETUP=true; shift ;;
     --stack-dir) STACK_DIR="$2"; shift 2 ;;
     --version) STACK_VERSION="$2"; ES_IMAGE="registry1.dso.mil/ironbank/elastic/elasticsearch/elasticsearch:${STACK_VERSION}"; KIBANA_IMAGE="registry1.dso.mil/ironbank/elastic/kibana/kibana:${STACK_VERSION}"; AGENT_IMAGE="registry1.dso.mil/ironbank/elastic/beats/elastic-agent:${STACK_VERSION}"; ES_IMAGE_LEGACY="docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}"; KIBANA_IMAGE_LEGACY="docker.elastic.co/kibana/kibana:${STACK_VERSION}"; AGENT_IMAGE_LEGACY="docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}"; AGENT_IMAGE_LEGACY2="docker.elastic.co/beats/elastic-agent:${STACK_VERSION}"; EPR_IMAGE="docker.elastic.co/package-registry/distribution:${STACK_VERSION}"; EPR_IMAGE_FIPS="docker.elastic.co/package-registry/distribution:${STACK_VERSION}-fips"; shift 2 ;;
@@ -88,13 +113,58 @@ while [[ $# -gt 0 ]]; do
     --fleet-cert) EXTERNAL_FLEET_CERT="$2"; shift 2 ;;
     --fleet-key) EXTERNAL_FLEET_KEY="$2"; shift 2 ;;
     -h|--help) sed -n '1,80p' "$0"; exit 0 ;;
+    up|down|status) shift ;;
     *) die "Unknown arg: $1" ;;
   esac
 done
 
-# Auto-enable secondary-disk setup when the default/selected disk is present.
-if [[ "$SKIP_DISK_SETUP" != "true" && "$SETUP_DISK" != "true" && -n "$DATA_DISK" && -b "$DATA_DISK" ]]; then
+# Physical disk ancestors of /, /boot, /boot/efi (through LVM/device-mapper).
+is_os_disk() {
+  local disk="$1" m src d base abase
+  [[ -n "$disk" && -b "$disk" ]] || return 1
+  base="${disk##*/}"
+  for m in / /boot /boot/efi; do
+    src=$(findmnt -no SOURCE "$m" 2>/dev/null | head -1 | sed 's/\[.*\]//' || true)
+    [[ -n "$src" ]] || continue
+    for d in $(lsblk -s -n -r -o NAME "$src" 2>/dev/null || true); do
+      abase="${d##*/}"
+      if [[ "$base" == "$abase" ]]; then return 0; fi
+      case "$abase" in
+        "${base}"[0-9]*|"${base}"p[0-9]*) return 0 ;;
+      esac
+    done
+  done
+  return 1
+}
+
+# Resolve secondary disk safely. Linux device letters (sda/sdb) can re-enumerate across
+# reboots (e.g. after RAM/vCPU changes), so NEVER blindly assume /dev/sdb is non-OS.
+if mountpoint -q "$DATA_MOUNT" 2>/dev/null; then
+  msrc=$(findmnt -no SOURCE "$DATA_MOUNT" 2>/dev/null | head -1 | sed 's/\[.*\]//' || true)
+  if [[ -n "$msrc" && -b "$msrc" ]]; then
+    pdisk=$(lsblk -s -n -r -o NAME,TYPE "$msrc" 2>/dev/null | awk '$2=="disk" {print $1}' | head -1 || true)
+    if [[ -n "$pdisk" ]]; then
+      resolved_disk="/dev/${pdisk##*/}"
+      if [[ -z "$DATA_DISK" ]]; then DATA_DISK="$resolved_disk"; fi
+    fi
+  fi
+  # Already mounted: skip partition/format so re-runs never touch the data disk layout.
+  if [[ "$FORCE_DISK_SETUP" != "true" ]]; then
+    SKIP_DISK_SETUP=true
+  fi
   SETUP_DISK=true
+  log "Data mount $DATA_MOUNT already mounted from ${msrc:-unknown} (backing disk ${DATA_DISK:-unknown}); skipping partition/format."
+elif [[ -z "$DATA_DISK" ]]; then
+  for cand in /dev/sdb /dev/sdc /dev/sdd /dev/vdb /dev/vdc; do
+    [[ -b "$cand" ]] || continue
+    if ! is_os_disk "$cand"; then DATA_DISK="$cand"; break; fi
+  done
+  if [[ -n "$DATA_DISK" && -b "$DATA_DISK" && "$SKIP_DISK_SETUP" != "true" ]]; then
+    SETUP_DISK=true
+  fi
+fi
+if [[ -n "$DATA_DISK" ]] && is_os_disk "$DATA_DISK"; then
+  die "Refusing to use OS/root disk ($DATA_DISK) for DATA_MOUNT=$DATA_MOUNT"
 fi
 
 # Resolve STACK_DIR default. Prefer /mnt/elastic when mounted (or being set up) to keep
@@ -109,6 +179,16 @@ if [[ -z "$STACK_DIR" ]]; then
   fi
 fi
 [[ -n "$TMPDIR_BASE" ]] || TMPDIR_BASE="${STACK_DIR}/tmp"
+
+# Auto-enable airgap when the EPR tarball or image is present (allows zero-arg airgap installs).
+if [[ -z "$AIRGAP" ]]; then
+  if [[ -f "$IMAGE_DIR/package-registry-${STACK_VERSION}.tar.gz" ]] ||      (command -v podman >/dev/null 2>&1 && podman image exists "$EPR_IMAGE" 2>/dev/null); then
+    AIRGAP=true
+  else
+    AIRGAP=false
+  fi
+fi
+log "Airgap mode=${AIRGAP} (override with --airgap / --no-airgap)"
 
 
 # ---------- secondary disk / storage setup ----------
@@ -189,11 +269,30 @@ driver = "overlay"
 graphroot = "${mount}/containers/storage"
 runroot = "/run/containers/storage"
 CONF
+  # Also set graphroot in main storage.conf (RHEL9/podman may not honor drop-in for this key).
+  if [[ -f /etc/containers/storage.conf ]]; then
+    if grep -q '^graphroot = ' /etc/containers/storage.conf; then
+      sed -i "s|^graphroot = .*|graphroot = \"${mount}/containers/storage\"|" /etc/containers/storage.conf
+    elif grep -q '^#graphroot = ' /etc/containers/storage.conf; then
+      sed -i "s|^#graphroot = .*|graphroot = \"${mount}/containers/storage\"|" /etc/containers/storage.conf
+    fi
+  fi
   log "Configured podman graphroot -> ${mount}/containers/storage"
 
-  # Apply new storage config.
-  if command -v podman >/dev/null 2>&1; then
-    podman system migrate >/dev/null 2>&1 || true
+  # Apply new storage config only if graphroot is not already on the data disk
+  # (idempotent re-runs must not stop healthy containers or run podman system migrate).
+  local current_graphroot
+  current_graphroot=$(podman info --format '{{.Store.GraphRoot}}' 2>/dev/null || echo "")
+  if [[ "$current_graphroot" != "${mount}/containers/storage" ]]; then
+    if command -v podman >/dev/null 2>&1; then
+      if [[ -n "$(podman ps -q 2>/dev/null)" ]]; then
+        log "Stopping running containers before podman system migrate..."
+        podman stop -a >/dev/null 2>&1 || true
+      fi
+      podman system migrate >/dev/null 2>&1 || true
+    fi
+  else
+    log "Podman graphroot already ${mount}/containers/storage; skipping storage migration."
   fi
 
   # Migrate existing podman data if present and target is empty.
@@ -210,6 +309,8 @@ CONF
     else
       cp -a "$old"/. "${mount}/containers/storage"/
     fi
+    # Remove db state that embeds the old graphroot path; podman will rebuild it.
+    rm -f "${mount}/containers/storage/db.sql" "${mount}/containers/storage/libpod/bolt_state.db"
     log "Migration complete. Old data left at $old (remove manually after verifying)."
   fi
 
@@ -217,9 +318,10 @@ CONF
   if command -v semanage >/dev/null; then
     semanage fcontext -a -e /var/lib/containers "${mount}/containers" 2>/dev/null || \
       semanage fcontext -m -e /var/lib/containers "${mount}/containers" 2>/dev/null || true
-    semanage fcontext -a -t container_file_t "${mount}/elastic-stack(/.*)?" 2>/dev/null || \
-      semanage fcontext -m -t container_file_t "${mount}/elastic-stack(/.*)?" 2>/dev/null || true
-    restorecon -R "$mount/containers" "$mount/elastic-stack" >/dev/null 2>&1 || true
+    # Mountpoint root itself must be mnt_t (NOT unlabeled_t and NOT container_file_t).
+    semanage fcontext -a -t mnt_t "$mount" 2>/dev/null || semanage fcontext -m -t mnt_t "$mount" 2>/dev/null || true
+    restorecon -F "$mount" >/dev/null 2>&1 || true
+    semanage fcontext -a -t container_file_t "${mount}/elastic-stack/certs(/.*)?" 2>/dev/null || true
   fi
 
   # fapolicyd: allow execution/reads under the new container storage.
@@ -265,22 +367,50 @@ decrypt_license() {
 # Resolve license JSON to a temp file (prints path). Caller removes it.
 resolve_license_file() {
   local out="$1"
+  local script_dir
+  script_dir="$(cd "$(dirname "$0")" && pwd)"
   if [[ -n "$LICENSE_FILE" ]]; then
     [[ -f "$LICENSE_FILE" ]] || die "License file not found: $LICENSE_FILE"
     cp -f "$LICENSE_FILE" "$out"
     return 0
   fi
   local enc="$LICENSE_ENC"
-  if [[ -z "$enc" && -f "$(dirname "$0")/license/license.enc" ]]; then
-    enc="$(dirname "$0")/license/license.enc"
+  local auto_enc=false
+  if [[ -z "$enc" ]]; then
+    # Prefer an unencrypted license file already present on disk (no passphrase needed).
+    local plain=""
+    for cand in "$script_dir"/peo-iews-*.json "$script_dir"/license/license.json "$script_dir"/license.json; do
+      if [[ -f "$cand" ]]; then plain="$cand"; break; fi
+    done
+    if [[ -n "$plain" ]]; then
+      cp -f "$plain" "$out"
+      return 0
+    fi
+    if [[ -f "$script_dir/license/license.enc" ]]; then
+      enc="$script_dir/license/license.enc"
+      auto_enc=true
+    fi
   fi
   if [[ -n "$enc" ]]; then
-    [[ -f "$enc" ]] || die "Encrypted license not found: $enc"
-    if [[ -z "$LICENSE_PASS" ]]; then
+    [[ -f "$enc" ]] || { [[ "$auto_enc" == "true" ]] && return 1; die "Encrypted license not found: $enc"; }
+    if [[ -z "$LICENSE_PASS" && -t 0 ]]; then
       read -r -s -p "License decryption password: " LICENSE_PASS || true; echo
     fi
-    [[ -n "$LICENSE_PASS" ]] || die "License decryption password required (--license-pass or LICENSE_PASS)"
-    decrypt_license "$enc" "$LICENSE_PASS" > "$out" || { rm -f "$out"; die "Failed to decrypt license (wrong password or corrupt file)"; }
+    if [[ -z "$LICENSE_PASS" ]]; then
+      if [[ "$auto_enc" == "true" ]]; then
+        log "Skipping encrypted license ($enc): no passphrase supplied (set LICENSE_PASS or --license-pass, or place plaintext license on host)."
+        return 1
+      fi
+      die "License decryption password required (--license-pass or LICENSE_PASS)"
+    fi
+    if ! decrypt_license "$enc" "$LICENSE_PASS" > "$out" 2>/dev/null; then
+      rm -f "$out"
+      if [[ "$auto_enc" == "true" ]]; then
+        log "WARNING: could not decrypt auto-detected license ($enc); continuing without staged license."
+        return 1
+      fi
+      die "Failed to decrypt license (wrong password or corrupt file)"
+    fi
     return 0
   fi
   return 1
@@ -297,8 +427,8 @@ apply_license() {
   fi
   local ca="$STACK_DIR/certs/ca/ca.crt"
   [[ -f "$ca" ]] || die "CA not found at $ca (is the stack installed?)"
-  # shellcheck disable=SC1090
-  set -a; source "$STACK_DIR/.env"; set +a
+  ELASTIC_PASSWORD="$(sed -n 's/^ELASTIC_PASSWORD=//p' "$STACK_DIR/.env" | tail -n 1)"
+  [[ -n "$ELASTIC_PASSWORD" ]] || die "ELASTIC_PASSWORD missing from $STACK_DIR/.env"
   log "Applying Elastic license..."
   local resp http
   resp=$(mktemp)
@@ -328,19 +458,33 @@ fi
 
 DEFAULT_IP=$(hostname -I | awk '{print $1}')
 DEFAULT_HOSTNAME=$(hostname -f)
-read -r -p "Elastic IP address [${DEFAULT_IP}]: " USER_IP
+# On non-interactive re-runs keep existing HOST_IP/HOST_NAME so already-issued cert SANs stay valid.
+if [[ -f "$STACK_DIR/.env" ]]; then
+  ENV_HOST_IP=$(sed -n 's/^HOST_IP=//p' "$STACK_DIR/.env" | tail -n 1)
+  ENV_HOST_NAME=$(sed -n 's/^HOST_NAME=//p' "$STACK_DIR/.env" | tail -n 1)
+  [[ -n "$ENV_HOST_IP" ]] && DEFAULT_IP="$ENV_HOST_IP"
+  [[ -n "$ENV_HOST_NAME" ]] && DEFAULT_HOSTNAME="$ENV_HOST_NAME"
+fi
+USER_IP=""
+USER_HOSTNAME=""
+USER_ELASTIC_PASSWORD=""
+if [[ -t 0 ]]; then
+  read -r -p "Elastic IP address [${DEFAULT_IP}]: " USER_IP || true
+  read -r -p "Elastic hostname/FQDN [${DEFAULT_HOSTNAME}]: " USER_HOSTNAME || true
+  read -r -s -p "Elastic 'elastic' user password [${USER_PASSWORD}]: " USER_ELASTIC_PASSWORD || true
+  echo
+  if [[ -n "$USER_ELASTIC_PASSWORD" ]]; then
+    USER_ELASTIC_PASSWORD2=""
+    read -r -s -p "Confirm elastic password: " USER_ELASTIC_PASSWORD2 || true
+    echo
+    [[ "$USER_ELASTIC_PASSWORD" == "${USER_ELASTIC_PASSWORD2:-}" ]] || die "Passwords do not match."
+  fi
+else
+  log "Non-interactive stdin: IP=${DEFAULT_IP} HOST=${DEFAULT_HOSTNAME} password=[default]"
+fi
 HOST_IP=${USER_IP:-$DEFAULT_IP}
-read -r -p "Elastic hostname/FQDN [${DEFAULT_HOSTNAME}]: " USER_HOSTNAME
 HOST_NAME=${USER_HOSTNAME:-$DEFAULT_HOSTNAME}
 [[ -n "$HOST_NAME" ]] || HOST_NAME="$HOST_IP"
-read -r -s -p "Elastic 'elastic' user password [leave blank to generate random]: " USER_ELASTIC_PASSWORD || true
-echo
-USER_ELASTIC_PASSWORD=${USER_ELASTIC_PASSWORD:-}
-if [[ -n "$USER_ELASTIC_PASSWORD" ]]; then
-  read -r -s -p "Confirm elastic password: " USER_ELASTIC_PASSWORD2 || true
-  echo
-  [[ "$USER_ELASTIC_PASSWORD" == "${USER_ELASTIC_PASSWORD2:-}" ]] || die "Passwords do not match."
-fi
 
 log "Installer v${INSTALLER_VERSION} | Stack ${STACK_VERSION} | IP=${HOST_IP} HOST=${HOST_NAME}"
 
@@ -360,11 +504,18 @@ driver = "overlay"
 graphroot = "${DATA_MOUNT}/containers/storage"
 runroot = "/run/containers/storage"
 CONF
+  # Also set graphroot in main storage.conf (RHEL9/podman may not honor drop-in for this key).
+  if [[ -f /etc/containers/storage.conf ]]; then
+    if grep -q '^graphroot = ' /etc/containers/storage.conf; then
+      sed -i "s|^graphroot = .*|graphroot = \"${DATA_MOUNT}/containers/storage\"|" /etc/containers/storage.conf
+    elif grep -q '^#graphroot = ' /etc/containers/storage.conf; then
+      sed -i "s|^#graphroot = .*|graphroot = \"${DATA_MOUNT}/containers/storage\"|" /etc/containers/storage.conf
+    fi
+  fi
   if command -v podman >/dev/null 2>&1 && [[ -n "$(podman ps -q 2>/dev/null)" ]]; then
     log "Stopping running containers before storage migration..."
     podman stop -a >/dev/null 2>&1 || true
   fi
-  if command -v podman >/dev/null 2>&1; then podman system migrate >/dev/null 2>&1 || true; fi
   # Migrate existing podman storage if target is empty.
   if [[ -d /var/lib/containers/storage ]] && [[ "$(ls -A /var/lib/containers/storage 2>/dev/null)" ]] && [[ ! "$(ls -A "${DATA_MOUNT}/containers/storage" 2>/dev/null)" ]]; then
     log "Migrating existing podman storage to ${DATA_MOUNT}/containers/storage..."
@@ -373,8 +524,11 @@ CONF
     else
       cp -a /var/lib/containers/storage/. "${DATA_MOUNT}/containers/storage"/
     fi
+    # Remove db state that embeds the old graphroot path; podman will rebuild it.
+    rm -f "${DATA_MOUNT}/containers/storage/db.sql" "${DATA_MOUNT}/containers/storage/libpod/bolt_state.db"
     log "Podman storage migration complete (old data left at /var/lib/containers/storage)."
   fi
+  if command -v podman >/dev/null 2>&1; then podman system migrate >/dev/null 2>&1 || true; fi
   # Migrate existing stack dir to data mount (keep compat symlink).
   for old_stack in /opt/elastic-stack /opt/elastic; do
     if [[ -d "$old_stack" && ! -L "$old_stack" && "$old_stack" != "${DATA_MOUNT}/elastic-stack" ]]; then
@@ -471,13 +625,27 @@ xpack.security.session.idleTimeout: "15m"
 xpack.security.session.lifespan: "8h"
 server.ssl.supportedProtocols: ["TLSv1.3", "TLSv1.2"]
 server.securityResponseHeaders.strictTransportSecurity: "max-age=31536000; includeSubDomains"
+# Airgap Fleet configuration (must be in kibana.yml — not supported via env vars).
+xpack.fleet.registryUrl: "${EPR_URL:-}"
+xpack.fleet.isAirGapped: ${AIRGAP:-false}
 KIBANAYML
 chown 1000:0 "$STACK_DIR/config/kibana.yml"
 chmod 640 "$STACK_DIR/config/kibana.yml"
 
 if command -v semanage >/dev/null; then
-  semanage fcontext -a -t container_file_t "$STACK_DIR(/.*)?" 2>/dev/null || semanage fcontext -m -t container_file_t "$STACK_DIR(/.*)?" 2>/dev/null || true
-  restorecon -R "$STACK_DIR" >/dev/null || true
+  # Drop old blanket rule that labeled scripts container_file_t (breaks systemd execution).
+  semanage fcontext -d "$STACK_DIR(/.*)?" 2>/dev/null || true
+  semanage fcontext -a -t var_t "$STACK_DIR" 2>/dev/null || semanage fcontext -m -t var_t "$STACK_DIR" 2>/dev/null || true
+  for sub in certs config esdata kibanadata fleetdata artifacts; do
+    semanage fcontext -a -t container_file_t "$STACK_DIR/$sub(/.*)?" 2>/dev/null || \
+      semanage fcontext -m -t container_file_t "$STACK_DIR/$sub(/.*)?" 2>/dev/null || true
+  done
+  if mountpoint -q "$DATA_MOUNT" 2>/dev/null; then
+    semanage fcontext -a -t mnt_t "$DATA_MOUNT" 2>/dev/null || semanage fcontext -m -t mnt_t "$DATA_MOUNT" 2>/dev/null || true
+    restorecon -F "$DATA_MOUNT" >/dev/null 2>&1 || true
+  fi
+  restorecon -F "$STACK_DIR" >/dev/null 2>&1 || true
+  restorecon -R "$STACK_DIR"/{certs,config,esdata,kibanadata,fleetdata,artifacts} >/dev/null 2>&1 || true
 fi
 
 # ---------- externally supplied TLS certificates (optional) ----------
@@ -540,102 +708,111 @@ mkdir -p "$TMPDIR_BASE"
 export TMPDIR="$TMPDIR_BASE"
 
 load_or_pull() {
+  # load_or_pull <canonical_image> <tar_path> <alias1> [alias2 ...] [cdn_pull1] [cdn_pull2 ...]
+  #   Phase 1: If canonical image already present, done.
+  #   Phase 2: If any alias image already present, retag -> canonical, done.
+  #   Phase 3: If tar.gz exists, load it, then retag if needed.
+  #   Phase 4: Pull from each CDN/pull source in order (retag on first success).
+  #   Phase 5: Die if nothing worked.
   local image="$1" tar="$2"; shift 2
-  local aliases=("$@")
+  local aliases=() pull_sources=()
+  for item in "$@"; do
+    pull_sources+=("$item")  # all remaining args are pull sources (aliases + cdn).
+  done
   if podman image exists "$image"; then log "Image present: $image"; return 0; fi
-  # Accept an already-present legacy/alias name and retag to canonical.
-  for alt in "${aliases[@]}"; do
-    if [[ -n "$alt" ]] && podman image exists "$alt"; then
-      log "Retagging $alt -> $image"
-      podman tag "$alt" "$image"
+  for src in "${pull_sources[@]}"; do
+    if podman image exists "$src"; then
+      log "Retagting existing image $src -> $image"
+      podman tag "$src" "$image"
       return 0
     fi
   done
   if [[ -f "$tar" ]]; then
     log "Loading $image from $tar (TMPDIR=$TMPDIR) ..."
     gunzip -c "$tar" | podman load
-    # If the tar contained a legacy name, retag to the canonical name.
-    if ! podman image exists "$image"; then
-      for alt in "${aliases[@]}"; do
-        if [[ -n "$alt" ]] && podman image exists "$alt"; then
-          log "Retagging $alt -> $image"
-          podman tag "$alt" "$image"
-          break
-        fi
-      done
-    fi
+    # Retag from any alias the tar might contain under a different name.
+    for src in "${pull_sources[@]}"; do
+      if [[ -n "$src" ]] && podman image exists "$src"; then
+        log "Retagting loaded image $src -> $image"
+        podman tag "$src" "$image"
+        break
+      fi
+    done
     podman image exists "$image" || die "Loaded $tar but image $image not found (check tar contents/tags)"
-  else
-    log "Pulling $image ..."
-    podman pull "$image"
+    return 0
   fi
+  # No tar and no image present: try pulling each CDN source in order.
+  for src in "${pull_sources[@]}"; do
+    [[ -z "$src" ]] && continue
+    log "Pulling $image from upstream: $src ..."
+    if podman pull "$src" 2>/dev/null; then
+      log "Retagting pull $src -> $image"
+      podman tag "$src" "$image"
+      return 0
+    fi
+  done
+  die "All image sources exhausted for $image. Provide the tar.gz in $IMAGE_DIR or ensure network can reach the registries."
 }
 
-load_or_pull "$ES_IMAGE" "$IMAGE_DIR/elasticsearch-${STACK_VERSION}.tar.gz" "$ES_IMAGE_LEGACY"
-load_or_pull "$KIBANA_IMAGE" "$IMAGE_DIR/kibana-${STACK_VERSION}.tar.gz" "$KIBANA_IMAGE_LEGACY"
+load_or_pull "$ES_IMAGE" "$IMAGE_DIR/elasticsearch-${STACK_VERSION}.tar.gz" "$ES_IMAGE_LEGACY" "$ES_CDN_IMAGE" "$ES_DOCKERHUB"
+load_or_pull "$KIBANA_IMAGE" "$IMAGE_DIR/kibana-${STACK_VERSION}.tar.gz" "$KIBANA_IMAGE_LEGACY" "$KIBANA_CDN_IMAGE" "$KIBANA_DOCKERHUB"
 # Agent: accept either current or legacy names/tarball names.
 if [[ -f "$IMAGE_DIR/elastic-agent-${STACK_VERSION}.tar.gz" ]]; then
-  load_or_pull "$AGENT_IMAGE" "$IMAGE_DIR/elastic-agent-${STACK_VERSION}.tar.gz" "$AGENT_IMAGE_LEGACY" "$AGENT_IMAGE_LEGACY2"
+  load_or_pull "$AGENT_IMAGE" "$IMAGE_DIR/elastic-agent-${STACK_VERSION}.tar.gz" "$AGENT_IMAGE_LEGACY" "$AGENT_IMAGE_LEGACY2" "$AGENT_CDN_IMAGE" "$AGENT_DOCKERHUB"
 elif [[ -f "$IMAGE_DIR/beats-elastic-agent-${STACK_VERSION}.tar.gz" ]]; then
-  load_or_pull "$AGENT_IMAGE" "$IMAGE_DIR/beats-elastic-agent-${STACK_VERSION}.tar.gz" "$AGENT_IMAGE_LEGACY" "$AGENT_IMAGE_LEGACY2"
+  load_or_pull "$AGENT_IMAGE" "$IMAGE_DIR/beats-elastic-agent-${STACK_VERSION}.tar.gz" "$AGENT_IMAGE_LEGACY" "$AGENT_IMAGE_LEGACY2" "$AGENT_CDN_IMAGE" "$AGENT_DOCKERHUB"
 else
-  if ! podman image exists "$AGENT_IMAGE" && ! podman image exists "$AGENT_IMAGE_LEGACY" && ! podman image exists "$AGENT_IMAGE_LEGACY2"; then
-    podman pull "$AGENT_IMAGE" || die "Missing agent image. Provide $IMAGE_DIR/elastic-agent-${STACK_VERSION}.tar.gz for airgap installs."
-  fi
-  if ! podman image exists "$AGENT_IMAGE"; then
-    for alt in "$AGENT_IMAGE_LEGACY" "$AGENT_IMAGE_LEGACY2"; do
-      if podman image exists "$alt"; then podman tag "$alt" "$AGENT_IMAGE"; break; fi
-    done
-  fi
+  # No tar: try pulling from upstream mirrors in order.
+  load_or_pull "$AGENT_IMAGE" "NO_TAR" "$AGENT_IMAGE_LEGACY" "$AGENT_IMAGE_LEGACY2" "$AGENT_CDN_IMAGE" "$AGENT_DOCKERHUB"
 fi
 
 if [[ "$AIRGAP" == "true" ]]; then
   # EPR: upstream Elastic distribution image (no Iron Bank equivalent confirmed).
-  # Prefer a local tarball for true airgap.
-  if [[ -f "$IMAGE_DIR/package-registry-${STACK_VERSION}.tar.gz" ]]; then
-    load_or_pull "$EPR_IMAGE" "$IMAGE_DIR/package-registry-${STACK_VERSION}.tar.gz"
-  elif podman image exists "$EPR_IMAGE"; then
-    log "Image present: $EPR_IMAGE"
-  else
-    log "Pulling $EPR_IMAGE (upstream; not Iron Bank) ..."
-    podman pull "$EPR_IMAGE" || die "Missing EPR image. Provide $IMAGE_DIR/package-registry-${STACK_VERSION}.tar.gz for airgap installs."
-  fi
+  # Prefer a local tarball for true airgap; fall through to upstream pull.
+  load_or_pull "$EPR_IMAGE" "$IMAGE_DIR/package-registry-${STACK_VERSION}.tar.gz" "$EPR_IMAGE"
+  # EPR FIPS variant (if explicitly requested via --epr-image or auto-detected).
+  load_or_pull "$EPR_IMAGE_FIPS" "$IMAGE_DIR/package-registry-${STACK_VERSION}-fips.tar.gz" "$EPR_IMAGE_FIPS"
 
-  # Artifacts web server: Iron Bank nginx preferred.
+  # Artifacts web server: local tar preferred; pull from CDN if none found.
   if [[ -f "$IMAGE_DIR/nginx-$(basename "${NGINX_IMAGE##*:}").tar.gz" ]]; then
-    load_or_pull "$NGINX_IMAGE" "$IMAGE_DIR/nginx-$(basename "${NGINX_IMAGE##*:}").tar.gz"
+    load_or_pull "$NGINX_IMAGE" "$IMAGE_DIR/nginx-$(basename "${NGINX_IMAGE##*:}").tar.gz" "$NGINX_CDN_IMAGE"
   elif [[ -f "$IMAGE_DIR/nginx.tar.gz" ]]; then
-    load_or_pull "$NGINX_IMAGE" "$IMAGE_DIR/nginx.tar.gz"
+    load_or_pull "$NGINX_IMAGE" "$IMAGE_DIR/nginx.tar.gz" "$NGINX_CDN_IMAGE"
   else
-    load_or_pull "$NGINX_IMAGE" "$IMAGE_DIR/nginx-${NGINX_IMAGE##*:}.tar.gz"
+    load_or_pull "$NGINX_IMAGE" "NO_TAR" "$NGINX_CDN_IMAGE" "$NGINX_DOCKERHUB"
   fi
 fi
 
 if [[ "$WITH_NPM" == "true" ]]; then
   log "NOTE: pulling/loading Nginx Proxy Manager (NOT Iron Bank / NOT FIPS)."
-  if [[ -f "$IMAGE_DIR/nginx-proxy-manager.tar.gz" ]]; then
-    load_or_pull "$NPM_IMAGE" "$IMAGE_DIR/nginx-proxy-manager.tar.gz"
-  else
-    load_or_pull "$NPM_IMAGE" "$IMAGE_DIR/nginx-proxy-manager.tar.gz"
-  fi
+  load_or_pull "$NPM_IMAGE" "$IMAGE_DIR/nginx-proxy-manager.tar.gz" "$NPM_IMAGE"
 fi
 
-# ---------- .env (preserve existing secrets) ----------
+# ---------- .env (passwords default to DEFAULT_PASSWORD; preserve ENCRYPTION_KEY only) ----------
 if [[ -f "$STACK_DIR/.env" ]]; then
-  log "Preserving existing $STACK_DIR/.env"
-  # shellcheck disable=SC1090
-  set -a; source "$STACK_DIR/.env"; set +a
+  log "Preserving ENCRYPTION_KEY from $STACK_DIR/.env (passwords use configured/default password)"
+  env_get() { sed -n "s/^$1=//p" "$STACK_DIR/.env" | tail -n 1; }
+  [[ -n "${ENCRYPTION_KEY:-}" ]] || ENCRYPTION_KEY="$(env_get ENCRYPTION_KEY)"
 else
   log "Generating new $STACK_DIR/.env"
 fi
-# User-supplied password overrides generated/preserved value
-if [[ -n "${USER_ELASTIC_PASSWORD:-}" ]]; then
-  ELASTIC_PASSWORD="$USER_ELASTIC_PASSWORD"
-fi
-# Ensure all secrets exist
-[[ -n "${ELASTIC_PASSWORD:-}" ]] || ELASTIC_PASSWORD=$(openssl rand -base64 24 | tr -dc A-Za-z0-9 | head -c 24)
-[[ -n "${KIBANA_SYSTEM_PASSWORD:-}" ]] || KIBANA_SYSTEM_PASSWORD=$(openssl rand -base64 24 | tr -dc A-Za-z0-9 | head -c 24)
+# Default all passwords to DEFAULT_PASSWORD / --password value unless explicitly set in environment.
+ELASTIC_PASSWORD="${ELASTIC_PASSWORD:-${USER_PASSWORD}}"
+KIBANA_SYSTEM_PASSWORD="${KIBANA_SYSTEM_PASSWORD:-${USER_PASSWORD}}"
+[[ -n "$ELASTIC_PASSWORD" ]] || ELASTIC_PASSWORD="$USER_PASSWORD"
+[[ -n "$KIBANA_SYSTEM_PASSWORD" ]] || KIBANA_SYSTEM_PASSWORD="$USER_PASSWORD"
 [[ -n "${ENCRYPTION_KEY:-}" ]] || ENCRYPTION_KEY=$(openssl rand -base64 48 | tr -dc A-Za-z0-9 | head -c 32)
+
+# Size Elasticsearch heap/container memory to host RAM so ES never starves Kibana/EPR/Fleet (e.g. on 16 GB hosts).
+TOTAL_RAM_MB=$(awk '/MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 16000)
+if [[ -z "${ES_HEAP:-}" ]]; then
+  if   (( TOTAL_RAM_MB >= 48000 )); then ES_HEAP="12g"; ES_MEM_LIMIT="20g"
+  elif (( TOTAL_RAM_MB >= 28000 )); then ES_HEAP="8g";  ES_MEM_LIMIT="12g"
+  elif (( TOTAL_RAM_MB >= 12000 )); then ES_HEAP="4g";  ES_MEM_LIMIT="6g"
+  else                                ES_HEAP="2g";  ES_MEM_LIMIT="4g"; fi
+fi
+ES_MEM_LIMIT="${ES_MEM_LIMIT:-6g}"
+log "Elasticsearch heap=${ES_HEAP} mem_limit=${ES_MEM_LIMIT} (host RAM ${TOTAL_RAM_MB} MB)"
 # Airgap defaults
 EPR_URL=""
 EPR_PORT="${EPR_PORT:-8081}"
@@ -650,7 +827,12 @@ HOST_NAME=${HOST_NAME}
 ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
 KIBANA_SYSTEM_PASSWORD=${KIBANA_SYSTEM_PASSWORD}
 ENCRYPTION_KEY=${ENCRYPTION_KEY}
+ES_HEAP=${ES_HEAP}
+ES_MEM_LIMIT=${ES_MEM_LIMIT}
+ES_IMAGE=${ES_IMAGE}
+KIBANA_IMAGE=${KIBANA_IMAGE}
 AGENT_IMAGE=${AGENT_IMAGE}
+ES_FIPS=${ES_FIPS}
 AIRGAP=${AIRGAP}
 EPR_IMAGE=${EPR_IMAGE}
 EPR_URL=${EPR_URL}
@@ -687,7 +869,7 @@ map $sent_http_etag $elastic_etag {
 }
 server {
   listen 8080;
-  server_name _;
+  server_name localhost _;
   root /usr/share/nginx/html;
 
   location /downloads/ {
@@ -708,13 +890,40 @@ server {
   }
 }
 NGINX
-chmod 644 "$STACK_DIR/artifacts/nginx/artifacts.conf"
+cat > "$STACK_DIR/artifacts/nginx/nginx.conf" <<'NGINXMAIN'
+# Full main config for Iron Bank nginx (unprivileged user nginx; pid/logs on writable paths).
+# Iron Bank's stock nginx.conf appends its own server { listen 8080; root html; } block AFTER
+# conf.d/*.conf, which shadows /health and app paths. This main config includes conf.d only.
+worker_processes auto;
+error_log /var/log/nginx/error.log notice;
+pid /var/cache/nginx/nginx.pid;
+
+events {
+  worker_connections 1024;
+}
+
+http {
+  include /etc/nginx/mime.types;
+  default_type application/octet-stream;
+
+  log_format main '$remote_addr - $remote_user [$time_local] "$request" '
+                  '$status $body_bytes_sent "$http_referer" '
+                  '"$http_user_agent" "$http_x_forwarded_for"';
+
+  access_log /var/log/nginx/access.log main;
+  sendfile on;
+  keepalive_timeout 65;
+
+  include /etc/nginx/conf.d/*.conf;
+}
+NGINXMAIN
+chmod 644 "$STACK_DIR/artifacts/nginx/artifacts.conf" "$STACK_DIR/artifacts/nginx/nginx.conf"
 
 # ---------- compose ----------
 cat > "$STACK_DIR/compose.yaml" <<'YAML'
 services:
   setup:
-    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
+    image: ${ES_IMAGE}
     container_name: es-setup
     user: "0"
     volumes:
@@ -753,14 +962,15 @@ services:
     networks: [elastic]
 
   es01:
-    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
+    image: ${ES_IMAGE}
     container_name: es01
+    restart: unless-stopped
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: 24g
-    cpus: "8.0"
+    mem_limit: ${ES_MEM_LIMIT:-6g}
+    cpus: "6.0"
     logging:
       driver: journald
       options:
@@ -775,9 +985,9 @@ services:
       - discovery.type=single-node
       - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
       - bootstrap.memory_lock=true
-      - ES_JAVA_OPTS=-Xms12g -Xmx12g
+      - ES_JAVA_OPTS=-Xms${ES_HEAP:-4g} -Xmx${ES_HEAP:-4g}
       - xpack.security.enabled=true
-      - xpack.security.fips_mode.enabled=true
+      - xpack.security.fips_mode.enabled=${ES_FIPS:-true}
       - xpack.security.autoconfiguration.enabled=false
       - xpack.security.audit.enabled=true
       - xpack.security.audit.logfile.events.include=access_denied,access_granted,anonymous_access_denied,authentication_failed,connection_denied,tampered_request,run_as_denied,run_as_granted
@@ -796,21 +1006,22 @@ services:
     ulimits:
       memlock: {soft: -1, hard: -1}
     healthcheck:
-      test: ["CMD-SHELL", "curl -s --cacert config/certs/ca/ca.crt https://localhost:9200 | grep -q 'missing authentication credentials'"]
+      test: ["CMD-SHELL", "curl -sf --max-time 5 --cacert config/certs/ca/ca.crt -u elastic:${ELASTIC_PASSWORD} https://localhost:9200/_cluster/health >/dev/null || exit 1"]
       interval: 10s
       timeout: 10s
       retries: 60
     networks: [elastic]
 
   kibana:
-    image: docker.elastic.co/kibana/kibana:${STACK_VERSION}
+    image: ${KIBANA_IMAGE}
     container_name: kibana
+    restart: unless-stopped
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: 8g
-    cpus: "8.0"
+    mem_limit: 4g
+    cpus: "4.0"
     logging:
       driver: journald
       options:
@@ -825,7 +1036,8 @@ services:
     environment:
       - SERVER_NAME=${HOST_NAME}
       - SERVER_HOST=0.0.0.0
-      - ELASTICSEARCH_HOSTS=https://${HOST_NAME}:9200
+      - ELASTICSEARCH_HOSTS=https://es01:9200
+      - NODE_OPTIONS=--max-old-space-size=2048
       - ELASTICSEARCH_USERNAME=kibana_system
       - ELASTICSEARCH_PASSWORD=${KIBANA_SYSTEM_PASSWORD}
       - ELASTICSEARCH_SSL_CERTIFICATEAUTHORITIES=config/certs/ca/ca.crt
@@ -838,7 +1050,7 @@ services:
       - XPACK_FLEET_AGENTS_FLEET_SERVER_HOSTS=["https://${HOST_NAME}:8220"]
       - XPACK_FLEET_AGENTS_ELASTICSEARCH_HOSTS=["https://${HOST_NAME}:9200"]
       - XPACK_FLEET_ISAIRGAPPED=${AIRGAP:-false}
-      - XPACK_FLEET_REGISTRYURL=${EPR_URL:-}
+      - EPR_URL=${EPR_URL}
     healthcheck:
       test: ["CMD-SHELL", "curl -s -k https://localhost:5601/api/status | grep -q '\"level\":\"available\"'"]
       interval: 10s
@@ -849,11 +1061,12 @@ services:
   fleet-server:
     image: ${AGENT_IMAGE}
     container_name: fleet-server
+    restart: unless-stopped
     user: "0"
     security_opt:
       - no-new-privileges:true
-    mem_limit: 8g
-    cpus: "8.0"
+    mem_limit: 2g
+    cpus: "2.0"
     logging:
       driver: journald
       options:
@@ -866,7 +1079,7 @@ services:
       - "${HOST_NAME}:${HOST_IP}"
     environment:
       - FLEET_SERVER_ENABLE=true
-      - FLEET_SERVER_ELASTICSEARCH_HOST=https://${HOST_NAME}:9200
+      - FLEET_SERVER_ELASTICSEARCH_HOST=https://es01:9200
       - FLEET_SERVER_ELASTICSEARCH_CA=/usr/share/elastic-agent/certs/ca/ca.crt
       - FLEET_SERVER_SERVICE_TOKEN=${FLEET_SERVER_SERVICE_TOKEN:-}
       - FLEET_SERVER_POLICY_ID=fleet-server-policy
@@ -881,7 +1094,7 @@ services:
       - KIBANA_FLEET_CA=/usr/share/elastic-agent/certs/ca/ca.crt
       - KIBANA_HOST=https://kibana:5601
       - FLEET_CA=/usr/share/elastic-agent/certs/ca/ca.crt
-      - ELASTICSEARCH_HOST=https://${HOST_NAME}:9200
+      - ELASTICSEARCH_HOST=https://es01:9200
       - ELASTICSEARCH_CA=/usr/share/elastic-agent/certs/ca/ca.crt
     networks: [elastic]
 YAML
@@ -896,20 +1109,25 @@ if [[ "${AIRGAP}" == "true" ]]; then
   package-registry:
     image: ${EPR_IMAGE}
     container_name: elastic-package-registry
+    restart: unless-stopped
     security_opt:
       - no-new-privileges:true
-    mem_limit: 1g
-    cpus: "1.0"
+    mem_limit: 4g
+    cpus: "4.0"
     logging:
       driver: journald
       options:
         tag: "elastic-epr"
-    # no host port publish; Kibana reaches this via http://package-registry:8080 on the docker network
+    environment:
+      # Soft Go memory target below the 4g cgroup cap so GC does not thrash at the limit.
+      - GOMEMLIMIT=3GiB
+    ports: ["127.0.0.1:${EPR_PORT:-8081}:8080"]
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:8080/health >/dev/null || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 30
+      test: ["CMD-SHELL", "curl -sf --max-time 5 http://127.0.0.1:8080/health >/dev/null || exit 1"]
+      start_period: 120s
+      interval: 15s
+      timeout: 10s
+      retries: 40
     networks: [elastic]
 
   # Static artifact server (Iron Bank nginx) for agent binaries and Elastic Defend artifacts.
@@ -917,6 +1135,7 @@ if [[ "${AIRGAP}" == "true" ]]; then
   artifacts-web:
     image: ${NGINX_IMAGE}
     container_name: elastic-artifacts
+    restart: unless-stopped
     security_opt:
       - no-new-privileges:true
     mem_limit: 512m
@@ -928,10 +1147,11 @@ if [[ "${AIRGAP}" == "true" ]]; then
     volumes:
       - /opt/elastic-stack/artifacts/downloads:/usr/share/nginx/html/downloads:ro,z
       - /opt/elastic-stack/artifacts/endpoint-artifacts:/usr/share/nginx/html/endpoint-artifacts:ro,z
+      - /opt/elastic-stack/artifacts/nginx/nginx.conf:/etc/nginx/nginx.conf:ro,z
       - /opt/elastic-stack/artifacts/nginx/artifacts.conf:/etc/nginx/conf.d/default.conf:ro,z
     ports: ["${ARTIFACTS_PORT:-9080}:8080"]
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:8080/health >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "curl -sf --max-time 5 http://127.0.0.1:8080/health >/dev/null || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 30
@@ -984,9 +1204,9 @@ cat > "$STACK_DIR/start-stack.sh" <<'SCRIPT'
 set -euo pipefail
 STACK_DIR=/opt/elastic-stack
 cd "$STACK_DIR"
-set -a; source .env; [ -f .fleet-token ] && source .fleet-token; set +a
+set -a; source .env; if [ -f .fleet-token ]; then source .fleet-token; fi; set +a
 COMPOSE="podman-compose -f compose.yaml"
-CURL_CA=(curl -sS --cacert /opt/elastic-stack/certs/ca/ca.crt)
+CURL_CA=(curl -sS --max-time 10 --cacert /opt/elastic-stack/certs/ca/ca.crt)
 
 # Ensure each service cert is a fullchain (leaf + CA), whether self-signed or
 # externally supplied. Runs on the host (openssl/awk available); podman-compose
@@ -1011,19 +1231,177 @@ normalize_certs() {
   echo "TLS certificates ready."
 }
 
-wait_es() {
-  echo "Waiting for Elasticsearch..."
-  for i in $(seq 1 150); do
-    if "${CURL_CA[@]}" https://localhost:9200 2>/dev/null | grep -q 'missing authentication credentials'; then
-      echo "Elasticsearch is up."; return 0; fi
-    sleep 5
-  done
-  echo "ERROR: Elasticsearch not ready" >&2; podman logs --tail 100 es01 >&2 || true; return 1
+es_code() { # http status for an authenticated ES GET
+  curl -s --connect-timeout 3 --max-time 8 --cacert "$STACK_DIR/certs/ca/ca.crt" -o /tmp/es-probe.json -w '%{http_code}' \
+    -u "elastic:${ELASTIC_PASSWORD}" "https://localhost:9200$1" 2>/dev/null || echo 000
 }
+
+reset_elastic_password() {
+  # Reset elastic via CLI to a temp password, then set it to ELASTIC_PASSWORD from .env via REST.
+  # Keeps ES and .env synchronized to the configured password (never overwrites .env with random).
+  local out tmp_pw code
+  out=$(podman exec es01 bin/elasticsearch-reset-password --url https://localhost:9200 -u elastic -a -b -f 2>&1) || { echo "$out" >&2; return 1; }
+  tmp_pw=$(printf '%s\n' "$out" | sed -n 's/.*New \(password\|value\):[[:space:]]*//p' | tail -n 1 | tr -d '\r' | tr -d ' ')
+  if [ -z "$tmp_pw" ]; then
+    echo "ERROR: could not parse temp elastic password from CLI output: $out" >&2
+    return 1
+  fi
+  code=$(curl -s --connect-timeout 3 --max-time 15 --cacert "$STACK_DIR/certs/ca/ca.crt" -o /tmp/elastic-pw.json -w '%{http_code}' \
+    -u "elastic:${tmp_pw}" -X POST "https://localhost:9200/_security/user/elastic/_password" \
+    -H 'Content-Type: application/json' -d "{\"password\":\"${ELASTIC_PASSWORD}\"}" 2>/dev/null || echo 000)
+  if [ "$code" != "200" ] && [ "$code" != "204" ]; then
+    echo "ERROR: setting elastic password to .env value failed (HTTP $code): $(cat /tmp/elastic-pw.json 2>/dev/null)" >&2
+    return 1
+  fi
+  echo "elastic password synchronized with .env."
+  return 0
+}
+
+ensure_elastic_password() { # verify elastic auth works with .env password, resetting if 401
+  local code i
+  for i in $(seq 1 15); do
+    code=$(es_code /)
+    if [ "$code" = "200" ]; then return 0; fi
+    if [ "$code" = "401" ]; then
+      reset_elastic_password || return 1
+      code=$(es_code /)
+      [ "$code" = "200" ] && return 0
+    fi
+    sleep 3
+  done
+  return 1
+}
+
+set_kibana_system_password() {
+  local code="" i
+  for i in $(seq 1 10); do
+    code=$(curl -s --max-time 10 --cacert "$STACK_DIR/certs/ca/ca.crt" -o /tmp/kbn-pw.json -w '%{http_code}' \
+      -u "elastic:${ELASTIC_PASSWORD}" -X POST "https://localhost:9200/_security/user/kibana_system/_password" \
+      -H 'Content-Type: application/json' -d "{\"password\":\"${KIBANA_SYSTEM_PASSWORD}\"}" 2>/dev/null || echo 000)
+    if [ "$code" = "200" ] || [ "$code" = "204" ]; then
+      return 0
+    fi
+    sleep 6
+  done
+  echo "ERROR: setting kibana_system password failed (HTTP $code): $(cat /tmp/kbn-pw.json 2>/dev/null)" >&2
+  return 1
+}
+
+wait_master() { # max_seconds -> 0 ok, 1 timeout/no master, 2 master up but elastic password mismatch (401)
+  local tries=$(( ${1:-120} / 3 )) i code
+  for i in $(seq 1 "$tries"); do
+    code=$(es_code /_cluster/health)
+    case "$code" in
+      200) return 0 ;;
+      401) return 2 ;;
+    esac
+    sleep 3
+  done
+  return 1
+}
+
+apply_staged_license() {
+  [ -f "$STACK_DIR/license.json" ] || return 1
+  local code
+  code=$(curl -s --connect-timeout 5 --max-time 30 --cacert "$STACK_DIR/certs/ca/ca.crt" -o /tmp/license-apply.json -w '%{http_code}' \
+    -u "elastic:${ELASTIC_PASSWORD}" -X PUT "https://localhost:9200/_license?acknowledge=true" \
+    -H 'Content-Type: application/json' --data-binary @"$STACK_DIR/license.json" 2>/dev/null || echo 000)
+  if [ "$code" != "200" ]; then
+    echo "WARN: license apply returned HTTP $code: $(cat /tmp/license-apply.json 2>/dev/null | head -c 600)" >&2
+    return 1
+  fi
+  return 0
+}
+
+license_fips_capable() {
+  curl -s --max-time 10 --cacert "$STACK_DIR/certs/ca/ca.crt" -u "elastic:${ELASTIC_PASSWORD}" \
+    "https://localhost:9200/_license" 2>/dev/null | \
+    python3 -c "import sys,json; t=json.load(sys.stdin)['license']['type'].lower(); sys.exit(0 if t in ('platinum','enterprise','trial') else 1)" 2>/dev/null
+}
+
+set_es_fips() { # true|false
+  if grep -q '^ES_FIPS=' "$STACK_DIR/.env"; then
+    sed -i "s/^ES_FIPS=.*/ES_FIPS=$1/" "$STACK_DIR/.env"
+  else
+    printf 'ES_FIPS=%s\n' "$1" >> "$STACK_DIR/.env"
+  fi
+  export ES_FIPS="$1"
+  $COMPOSE up -d es01
+}
+
+ensure_master_and_license() {
+  local want_fips="${ES_FIPS:-true}" rc=0
+  set +e; wait_master 45; rc=$?; set -e
+  if [ "$rc" = "0" ]; then
+    echo "Elasticsearch master is up."
+    return 0
+  fi
+  if [ "$rc" = "2" ]; then
+    echo "Elasticsearch master is up but elastic password differs from .env; resetting..."
+    reset_elastic_password || true
+    set +e; wait_master 60; rc=$?; set -e
+    [ "$rc" = "0" ] && { echo "Elasticsearch master is up."; return 0; }
+  fi
+  if [ "$want_fips" = "true" ] && podman logs es01 2>&1 | grep -q "FIPS mode cannot be used with a"; then
+    echo "Detected FIPS + BASIC license deadlock."
+    echo "Bootstrapping with FIPS temporarily disabled so the staged license can be applied..."
+    set_es_fips false
+    set +e; wait_master 90; rc=$?; set -e
+    if [ "$rc" = "2" ]; then
+      reset_elastic_password || true
+      set +e; wait_master 60; rc=$?; set -e
+    fi
+    if [ "$rc" != "0" ]; then
+      echo "ERROR: Elasticsearch master not ready during FIPS-off bootstrap." >&2
+      podman logs --tail 60 es01 >&2 || true
+      return 1
+    fi
+    ensure_elastic_password || true
+    if apply_staged_license && license_fips_capable; then
+      echo "FIPS-capable license applied; re-enabling Elasticsearch FIPS mode..."
+      set_es_fips true
+      # Retry loop: restart ES with FIPS on and wait for green + valid license.
+      local fips_attempt=0
+      while [ "$fips_attempt" -lt 3 ]; do
+        fips_attempt=$((fips_attempt + 1))
+        set +e; wait_master 180; rc=$?; set -e
+        if [ "$rc" = "0" ] && license_fips_capable; then
+          echo "Elasticsearch is up in FIPS mode with a valid license."
+          return 0
+        fi
+        echo "Retry $fips_attempt/3: Elasticsearch not green or license expired; waiting..."
+        sleep 15
+      done
+      echo "ERROR: Elasticsearch failed to reach FIPS + green state after retries." >&2
+      podman logs --tail 60 es01 >&2 || true
+      return 1
+    fi
+    echo "ERROR: Could not apply a Platinum/Enterprise license for FIPS mode." >&2
+    echo "Provide one via --license/--license-enc (or LICENSE_PASS for license.enc) and re-run, or pass --no-fips." >&2
+    return 1
+  fi
+  # Final non-FIPS / general attempt
+  if wait_master 60; then
+    ensure_elastic_password || true
+    # If license staged and license is still BASIC and FIPS is wanted, apply license then restart FIPS.
+    if [ "${ES_FIPS:-true}" = "true" ] && [ -f "$STACK_DIR/license.json" ] && ! license_fips_capable; then
+      if apply_staged_license && license_fips_capable; then
+        echo "License applied; restarting Elasticsearch with FIPS enabled..."
+        set_es_fips true
+        wait_master 180 || true
+      fi
+    fi
+    echo "Elasticsearch master is up."; return 0
+  fi
+  echo "ERROR: Elasticsearch not ready (no elected master responding to authenticated API)." >&2
+  podman logs --tail 100 es01 >&2 || true
+  return 1
+}
+
 wait_kibana() {
   echo "Waiting for Kibana..."
   for i in $(seq 1 180); do
-    s=$("${CURL_CA[@]}" https://localhost:5601/api/status 2>/dev/null || true)
+    s=$("${CURL_CA[@]}" -u "elastic:${ELASTIC_PASSWORD}" https://localhost:5601/api/status 2>/dev/null || true)
     if echo "$s" | grep -q '"level":"available"'; then echo "Kibana is up."; return 0; fi
     sleep 5
   done
@@ -1042,30 +1420,34 @@ case "${1:-up}" in
 
     normalize_certs
 
-    # Bring up airgap support services if present in compose
+    # Bring up airgap support services if present in compose.
+    # EPR indexes ~15k package zips on first boot and only opens :8080 once done; do NOT block ES startup on it.
     if [ "${AIRGAP:-false}" = "true" ]; then
       $COMPOSE up -d package-registry artifacts-web || true
-      echo "Waiting for package-registry..."
-      for i in $(seq 1 60); do
-        if curl -sf http://localhost:${EPR_PORT:-8081}/health >/dev/null 2>&1; then echo "Package registry is up."; break; fi
+      echo "Checking airgap support services (EPR may continue indexing in background)..."
+      for i in $(seq 1 15); do
+        if curl -sf --max-time 3 http://127.0.0.1:${ARTIFACTS_PORT:-9080}/health >/dev/null 2>&1; then echo "Artifacts web server is up."; break; fi
         sleep 2
       done
-      echo "Waiting for artifacts web server..."
-      for i in $(seq 1 30); do
-        if curl -sf http://localhost:${ARTIFACTS_PORT:-9080}/health >/dev/null 2>&1; then echo "Artifacts web server is up."; break; fi
-        sleep 2
-      done
+      if curl -sf --max-time 3 http://127.0.0.1:${EPR_PORT:-8081}/health >/dev/null 2>&1; then
+        echo "Package registry is up."
+      else
+        echo "Package registry still indexing packages in background (normal on first boot)."
+      fi
     fi
     # Optional NPM (if service exists in compose)
     if $COMPOSE config --services 2>/dev/null | grep -qx npm; then
       $COMPOSE up -d npm || true
     fi
 
-    $COMPOSE up -d es01; wait_es
+    export ES_FIPS="${ES_FIPS:-true}"
+    $COMPOSE up -d es01
+    ensure_master_and_license
 
+    ensure_elastic_password || { echo "ERROR: cannot authenticate to Elasticsearch as elastic" >&2; exit 1; }
     echo "Setting kibana_system password..."
-    printf '%s\n%s\n' "$KIBANA_SYSTEM_PASSWORD" "$KIBANA_SYSTEM_PASSWORD" | \
-      podman exec -i es01 bin/elasticsearch-reset-password --url https://localhost:9200 -u kibana_system -b -i >/dev/null || true
+    set_kibana_system_password
+    echo "kibana_system password set."
 
     $COMPOSE up -d kibana; wait_kibana
 
@@ -1077,62 +1459,124 @@ case "${1:-up}" in
       for i in $(seq 1 30); do
         code=$("${CURL_CA[@]}" -o "$out" -w '%{http_code}' -u "$AUTH" -H 'kbn-xsrf: true' -H 'Content-Type: application/json' -X "$method" "$url" -d "$data" 2>/dev/null || echo 000)
         case "$code" in 200|201|202|204|409) return 0 ;; esac
+        if [ "$code" = "400" ]; then
+          echo "WARN: Fleet API $method $url HTTP 400: $(head -c 400 "$out" 2>/dev/null)" >&2
+          return 0
+        fi
         sleep 5
       done
-      echo "WARN: Fleet API $method $url failed (HTTP $code); see $out" >&2
+      echo "WARN: Fleet API $method $url failed (HTTP $code): $(head -c 400 "$out" 2>/dev/null)" >&2
       return 0
     }
     fleet_api POST "$KBN/api/fleet/setup" /tmp/fleet-setup.json '{}'
     # Trust our CA in the default Fleet output (needed for agent monitoring over HTTPS)
-    FP=$(openssl x509 -fingerprint -sha256 -noout -in /opt/elastic-stack/certs/ca/ca.crt | sed 's/.*=//;s/://g' | tr 'A-F' 'a-f')
+    FP=$(openssl x509 -fingerprint -sha256 -noout -in "${STACK_DIR}/certs/ca/ca.crt" | sed 's/.*=//;s/://g' | tr 'A-F' 'a-f')
     fleet_api PUT "$KBN/api/fleet/outputs/fleet-default-output" /tmp/fleet-output.json "{\"name\":\"default\",\"type\":\"elasticsearch\",\"hosts\":[\"https://${HOST_NAME}:9200\"],\"is_default\":true,\"is_default_monitoring\":true,\"ca_trusted_fingerprint\":\"$FP\"}"
     fleet_api POST "$KBN/api/fleet/agent_policies?sys_monitoring=true" /tmp/fleet-policy.json '{"id":"fleet-server-policy","name":"Fleet Server policy","namespace":"default","monitoring_enabled":["logs","metrics"],"has_fleet_server":true}'
-    fleet_api POST "$KBN/api/fleet/service_tokens" /tmp/fleet-token.json '{}'
-    TOKEN=$(python3 -c 'import json; d=json.load(open("/tmp/fleet-token.json")); print(d.get("value",""))' 2>/dev/null || true)
+    TOKEN=""
+    if [ -f "$STACK_DIR/.fleet-token" ]; then
+      TOKEN=$(sed -n 's/^FLEET_SERVER_SERVICE_TOKEN=//p' "$STACK_DIR/.fleet-token" | tail -n 1)
+    fi
+    if [ -z "$TOKEN" ]; then
+      fleet_api POST "$KBN/api/fleet/service_tokens" /tmp/fleet-token.json '{}'
+      TOKEN=$(python3 -c 'import json; d=json.load(open("/tmp/fleet-token.json")); print(d.get("value") or (d.get("item") or {}).get("value",""))' 2>/dev/null || true)
+      if [ -n "$TOKEN" ]; then
+        printf 'FLEET_SERVER_SERVICE_TOKEN=%s\n' "$TOKEN" > "$STACK_DIR/.fleet-token"
+        chmod 600 "$STACK_DIR/.fleet-token"
+      fi
+    fi
     if [ -n "$TOKEN" ]; then
-      printf 'FLEET_SERVER_SERVICE_TOKEN=%s\n' "$TOKEN" > "$STACK_DIR/.fleet-token"
-      chmod 600 "$STACK_DIR/.fleet-token"
       export FLEET_SERVER_SERVICE_TOKEN="$TOKEN"
-      echo "Fleet service token created."
+      echo "Fleet service token ready."
+    else
+      echo "WARN: could not obtain Fleet service token" >&2
     fi
 
     # Configure local agent binary download source for airgap (serves /downloads/ from artifacts-web)
     if [ "${AIRGAP:-false}" = "true" ]; then
       ARTIFACTS_BASE_URL="http://${HOST_NAME}:${ARTIFACTS_PORT:-9080}/downloads/"
       echo "Configuring Fleet agent binary download source -> ${ARTIFACTS_BASE_URL}"
-      # Create (or update) a download source pointing at the local artifact mirror.
-      fleet_api POST "$KBN/api/fleet/agent_download_sources" /tmp/fleet-dl.json "{\"item\":{\"id\":\"local-airgap\",\"name\":\"Local Airgap Artifacts\",\"host\":\"${ARTIFACTS_BASE_URL}\",\"is_default\":true}}" || true
-      fleet_api PUT  "$KBN/api/fleet/agent_download_sources/local-airgap" /tmp/fleet-dl2.json "{\"item\":{\"name\":\"Local Airgap Artifacts\",\"host\":\"${ARTIFACTS_BASE_URL}\",\"is_default\":true}}" || true
+      # Always use POST with explicit id for first-create, then PUT to update (idempotent).
+      # Some Kibana versions reject PUT to an ID-less endpoint; prefer explicit POST+PUT.
+      DL_CODE=$("${CURL_CA[@]}" -o /tmp/fleet-dl.json -w '%{http_code}' -u "$AUTH" -H 'kbn-xsrf: true' -H 'Content-Type: application/json' -X PUT "$KBN/api/fleet/agent_download_sources/local-airgap" -d "{\"name\":\"Local Airgap Artifacts\",\"host\":\"${ARTIFACTS_BASE_URL}\",\"is_default\":true}" 2>/dev/null || echo 000)
+      if [ "$DL_CODE" = "404" ] || [ "$DL_CODE" = "400" ]; then
+        # Fallback: POST with explicit id.
+        fleet_api POST "$KBN/api/fleet/agent_download_sources" /tmp/fleet-dl2.json "{\"id\":\"local-airgap\",\"name\":\"Local Airgap Artifacts\",\"host\":\"${ARTIFACTS_BASE_URL}\",\"is_default\":true}"
+      elif [ "$DL_CODE" = "409" ]; then
+        # Conflict — resource exists; overwrite with PUT.
+        fleet_api PUT "$KBN/api/fleet/agent_download_sources/local-airgap" /tmp/fleet-dl3.json "{\"name\":\"Local Airgap Artifacts\",\"host\":\"${ARTIFACTS_BASE_URL}\",\"is_default\":true}"
+      fi
       # Also ensure default output points at our ES (idempotent)
       fleet_api PUT "$KBN/api/fleet/outputs/fleet-default-output" /tmp/fleet-output2.json "{\"name\":\"default\",\"type\":\"elasticsearch\",\"hosts\":[\"https://${HOST_NAME}:9200\"],\"is_default\":true,\"is_default_monitoring\":true,\"ca_trusted_fingerprint\":\"$FP\"}"
       echo "Fleet agent download source configured (local-airgap)."
       echo "NOTE: Populate ${STACK_DIR}/artifacts/downloads/ and ${STACK_DIR}/artifacts/endpoint-artifacts/ using airgap/mirror-artifacts.sh on a connected machine."
       echo "NOTE: For Elastic Defend, set each policy's advanced artifact base URL to http://${HOST_NAME}:${ARTIFACTS_PORT:-9080}/endpoint-artifacts/ (per OS) in the integration policy."
+
+      # Pre-flight check: warn if artifact directories are empty before Fleet starts.
+      DL_COUNT=$(find "$STACK_DIR/artifacts/downloads/" -maxdepth 1 -type f 2>/dev/null | wc -l || echo 0)
+      EP_COUNT=$(find "$STACK_DIR/artifacts/endpoint-artifacts/" -maxdepth 1 -type f 2>/dev/null | wc -l || echo 0)
+      if [ "$DL_COUNT" -eq 0 ]; then
+        echo "WARN: artifacts/downloads/ is empty — Fleet agents won't download binaries until populated."
+      else
+        echo "Artifacts check: downloads/ has $DL_COUNT file(s)."
+      fi
+      if [ "$EP_COUNT" -eq 0 ]; then
+        echo "WARN: artifacts/endpoint-artifacts/ is empty — Elastic Defend won't serve endpoints until populated."
+      else
+        echo "Artifacts check: endpoint-artifacts/ has $EP_COUNT file(s)."
+      fi
     fi
 
     $COMPOSE up -d fleet-server
     echo "Waiting for Fleet Server..."
-    for i in $(seq 1 150); do
-      s=$(curl -sk https://localhost:8220/api/status 2>/dev/null || true)
-      if echo "$s" | grep -q 'HEALTHY'; then echo "Fleet Server healthy."; echo "$s"; break; fi
+    fleet_healthy=false
+    for i in $(seq 1 36); do
+      s=$(curl -sk --connect-timeout 2 --max-time 5 https://localhost:8220/api/status 2>/dev/null || true)
+      if echo "$s" | grep -q 'HEALTHY'; then fleet_healthy=true; echo "Fleet Server healthy."; echo "$s"; break; fi
       sleep 5
     done
-
-    # Apply license if staged (idempotent). Safe to re-run.
-    if [ -f "$STACK_DIR/license.json" ]; then
-      echo "Applying Elastic license from $STACK_DIR/license.json ..."
-      LIC_HTTP=$(curl -sS --cacert /opt/elastic-stack/certs/ca/ca.crt -o /tmp/license-apply.json -w '%{http_code}' \
-        -u "elastic:${ELASTIC_PASSWORD}" -X PUT "https://localhost:9200/_license?acknowledge=true" \
-        -H 'Content-Type: application/json' --data-binary @"$STACK_DIR/license.json" 2>/dev/null || echo 000)
-      if [ "$LIC_HTTP" = "200" ]; then
-        echo "License applied."
-        curl -sS --cacert /opt/elastic-stack/certs/ca/ca.crt -u "elastic:${ELASTIC_PASSWORD}" "https://localhost:9200/_license" 2>/dev/null \
-          | python3 -c "import sys,json; d=json.load(sys.stdin)['license']; print('  type={} status={} expiry={}'.format(d.get('type'),d.get('status'),d.get('expiry_date_in_millis')))" 2>/dev/null || true
-      else
-        echo "WARN: License apply failed (HTTP $LIC_HTTP); see /tmp/license-apply.json" >&2
+    if [ "$fleet_healthy" != "true" ]; then
+      echo "WARN: Fleet Server not healthy yet; checking logs for stale token/state..." >&2
+      podman logs --tail 25 fleet-server >&2 2>&1 || true
+      if podman logs fleet-server 2>&1 | grep -qiE '401|403|unauthorized|security_exception|token.*(invalid|expired|not found)|fleet-server.*already'; then
+        echo "Refreshing Fleet service token and re-enrolling Fleet Server with clean state..."
+        rm -f "$STACK_DIR/.fleet-token"
+        TOKEN=""
+        fleet_api POST "$KBN/api/fleet/service_tokens" /tmp/fleet-token.json '{}'
+        TOKEN=$(python3 -c 'import json; d=json.load(open("/tmp/fleet-token.json")); print(d.get("value") or (d.get("item") or {}).get("value",""))' 2>/dev/null || true)
+        if [ -n "$TOKEN" ]; then
+          printf 'FLEET_SERVER_SERVICE_TOKEN=%s\n' "$TOKEN" > "$STACK_DIR/.fleet-token"
+          chmod 600 "$STACK_DIR/.fleet-token"
+          export FLEET_SERVER_SERVICE_TOKEN="$TOKEN"
+          podman rm -f fleet-server >/dev/null 2>&1 || true
+          rm -rf "$STACK_DIR/fleetdata"/*
+          $COMPOSE up -d fleet-server
+          for i in $(seq 1 36); do
+            s=$(curl -sk --connect-timeout 2 --max-time 5 https://localhost:8220/api/status 2>/dev/null || true)
+            if echo "$s" | grep -q 'HEALTHY'; then fleet_healthy=true; echo "Fleet Server healthy."; echo "$s"; break; fi
+            sleep 5
+          done
+        fi
       fi
     fi
 
+    # Apply license if staged and different/not yet active (idempotent). Safe to re-run.
+    if [ -f "$STACK_DIR/license.json" ]; then
+      if ! license_fips_capable; then
+        echo "Applying Elastic license from $STACK_DIR/license.json ..."
+        if apply_staged_license; then echo "License applied."; else echo "WARN: License apply failed; see /tmp/license-apply.json" >&2; fi
+      fi
+      "${CURL_CA[@]}" -u "elastic:${ELASTIC_PASSWORD}" "https://localhost:9200/_license" 2>/dev/null \
+        | python3 -c "import sys,json; d=json.load(sys.stdin)['license']; print('License: type={} status={} expiry={}'.format(d.get('type'),d.get('status'),d.get('expiry_date_in_millis')))" 2>/dev/null || true
+    fi
+
+    if [ "${AIRGAP:-false}" = "true" ]; then
+      if curl -sf --max-time 3 http://127.0.0.1:${EPR_PORT:-8081}/health >/dev/null 2>&1; then
+        echo "Package registry healthy."
+      else
+        echo "NOTE: package-registry is still indexing packages (check: curl -s http://127.0.0.1:${EPR_PORT:-8081}/health)."
+      fi
+    fi
     $COMPOSE ps
     ;;
   down) $COMPOSE down ;;
@@ -1142,27 +1586,35 @@ esac
 SCRIPT
 # Ensure start script paths match the actual STACK_DIR.
 sed -i "s|/opt/elastic-stack|${STACK_DIR}|g" "$STACK_DIR/start-stack.sh"
+chown root:root "$STACK_DIR/start-stack.sh"
 chmod 700 "$STACK_DIR/start-stack.sh"
+if command -v semanage >/dev/null; then
+  semanage fcontext -a -t bin_t "$STACK_DIR/start-stack.sh" 2>/dev/null || \
+    semanage fcontext -m -t bin_t "$STACK_DIR/start-stack.sh" 2>/dev/null || true
+fi
+restorecon -F "$STACK_DIR/start-stack.sh" >/dev/null 2>&1 || chcon -t bin_t "$STACK_DIR/start-stack.sh" 2>/dev/null || true
 
 # ---------- systemd ----------
 cat > /etc/systemd/system/elastic-stack.service <<EOF
 [Unit]
 Description=Elastic Stack (Elasticsearch, Kibana, Fleet Server) via Podman
+RequiresMountsFor=${STACK_DIR}
 Wants=network-online.target fapolicyd.service
-After=network-online.target fapolicyd.service
+After=local-fs.target network-online.target fapolicyd.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=${STACK_DIR}
-ExecStart=${STACK_DIR}/start-stack.sh up
+ExecStart=/bin/bash ${STACK_DIR}/start-stack.sh up
 ExecStop=/usr/bin/podman-compose -f ${STACK_DIR}/compose.yaml down
-TimeoutStartSec=900
+TimeoutStartSec=1800
 
 [Install]
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
+systemctl reset-failed elastic-stack.service >/dev/null 2>&1 || true
 systemctl enable elastic-stack.service >/dev/null
 
 log "Starting Elastic Stack..."
@@ -1174,4 +1626,40 @@ echo "  User:   elastic"
 echo "  Pass:   ${ELASTIC_PASSWORD}  (stored in ${STACK_DIR}/.env)"
 echo "  CA:     ${STACK_DIR}/certs/ca/ca.crt"
 echo "  Images: ${IMAGE_DIR} (for airgap: podman save | gzip)"
+cat > /root/README-elastic-stack.md <<EOF
+# Elastic Stack installation (installer v${INSTALLER_VERSION})
+
+## Endpoints
+- Kibana:        https://${HOST_NAME}:5601
+- Elasticsearch: https://${HOST_NAME}:9200
+- Fleet Server:  https://${HOST_NAME}:8220
+- Package Reg.:  http://127.0.0.1:${EPR_PORT:-8081}/health (airgap only, host loopback; Kibana uses http://package-registry:8080)
+
+## Credentials & TLS
+- User: elastic
+- Password: stored in ${STACK_DIR}/.env (ELASTIC_PASSWORD; default default_PASSWORD_8675309)
+- CA cert: ${STACK_DIR}/certs/ca/ca.crt
+
+## Layout & images
+- Stack dir: ${STACK_DIR} (on /dev/sdb mounted at ${DATA_MOUNT})
+- Podman graphroot: ${DATA_MOUNT}/containers/storage
+- Image archives: ${IMAGE_DIR}
+- Elasticsearch FIPS: ${ES_FIPS} (requires Platinum/Enterprise license; bootstrapped automatically)
+
+## Airgap / Elastic Defend (Airgap=${AIRGAP})
+- Local Package Registry (EPR): docker.elastic.co/package-registry/distribution:${STACK_VERSION}
+  (Upstream Elastic image; no Iron Bank EPR build exists for 9.5.6.)
+- Artifact server: ${NGINX_IMAGE} on port ${ARTIFACTS_PORT:-9080}
+  - Agent binaries:   ${STACK_DIR}/artifacts/downloads/
+  - Defend artifacts: ${STACK_DIR}/artifacts/endpoint-artifacts/
+  - Mirror on a connected host with: airgap/mirror-artifacts.sh
+  - In Kibana Fleet integration policy, point Defend artifact downloads at:
+    http://${HOST_NAME}:${ARTIFACTS_PORT:-9080}/endpoint-artifacts/
+
+## Operations
+  sudo ${STACK_DIR}/start-stack.sh {up|down|status}
+  sudo /opt/elastic-installer/install-elastic-stack.sh --up
+  sudo /opt/elastic-installer/install-elastic-stack.sh --status
+  sudo systemctl status elastic-stack.service
+EOF
 echo "  Docs:   /root/README-elastic-stack.md"
