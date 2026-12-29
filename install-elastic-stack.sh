@@ -675,8 +675,8 @@ check_cert_pair() {
 
 prepare_external_certs() {
   local ca="${EXTERNAL_CA:-${CERTS_DIR:+$CERTS_DIR/ca/ca.crt}}"
-  local esc="${EXTERNAL_ES_CERT:-${CERTS_DIR:+$CERTS_DIR/es01/es01.crt}}"
-  local esk="${EXTERNAL_ES_KEY:-${CERTS_DIR:+$CERTS_DIR/es01/es01.key}}"
+  local esc="${EXTERNAL_ES_CERT:-${CERTS_DIR:+$CERTS_DIR/elastic/elastic.crt}}"
+  local esk="${EXTERNAL_ES_KEY:-${CERTS_DIR:+$CERTS_DIR/elastic/elastic.key}}"
   local kc="${EXTERNAL_KIBANA_CERT:-${CERTS_DIR:+$CERTS_DIR/kibana/kibana.crt}}"
   local kk="${EXTERNAL_KIBANA_KEY:-${CERTS_DIR:+$CERTS_DIR/kibana/kibana.key}}"
   local fc="${EXTERNAL_FLEET_CERT:-${CERTS_DIR:+$CERTS_DIR/fleet-server/fleet-server.crt}}"
@@ -687,20 +687,20 @@ prepare_external_certs() {
   fi
   log "Installing externally supplied TLS certificates..."
   [[ -n "$ca" && -n "$esc" && -n "$esk" && -n "$kc" && -n "$kk" && -n "$fc" && -n "$fk" ]] \
-    || die "External certs require ca, es01 cert/key, kibana cert/key, and fleet-server cert/key."
+    || die "External certs require ca, elastic cert/key, kibana cert/key, and fleet-server cert/key."
 
   command -v openssl >/dev/null 2>&1 || die "openssl is required to validate external certificates"
 
-  mkdir -p "$STACK_DIR"/certs/{ca,es01,kibana,fleet-server}
+  mkdir -p "$STACK_DIR"/certs/{ca,elastic,kibana,fleet-server}
   cp -f "$ca"  "$STACK_DIR/certs/ca/ca.crt"
-  cp -f "$esc" "$STACK_DIR/certs/es01/es01.crt"
-  cp -f "$esk" "$STACK_DIR/certs/es01/es01.key"
+  cp -f "$esc" "$STACK_DIR/certs/elastic/elastic.crt"
+  cp -f "$esk" "$STACK_DIR/certs/elastic/elastic.key"
   cp -f "$kc"  "$STACK_DIR/certs/kibana/kibana.crt"
   cp -f "$kk"  "$STACK_DIR/certs/kibana/kibana.key"
   cp -f "$fc"  "$STACK_DIR/certs/fleet-server/fleet-server.crt"
   cp -f "$fk"  "$STACK_DIR/certs/fleet-server/fleet-server.key"
 
-  check_cert_pair es01         "$STACK_DIR/certs/es01/es01.crt"                 "$STACK_DIR/certs/es01/es01.key"
+  check_cert_pair elastic         "$STACK_DIR/certs/elastic/elastic.crt"                 "$STACK_DIR/certs/elastic/elastic.key"
   check_cert_pair kibana       "$STACK_DIR/certs/kibana/kibana.crt"             "$STACK_DIR/certs/kibana/kibana.key"
   check_cert_pair fleet-server "$STACK_DIR/certs/fleet-server/fleet-server.crt" "$STACK_DIR/certs/fleet-server/fleet-server.key"
   echo "External certificates accepted."
@@ -958,12 +958,12 @@ services:
           bin/elasticsearch-certutil ca --silent --pem -out config/certs/ca.zip;
           unzip -q config/certs/ca.zip -d config/certs;
         fi;
-        if [ ! -f config/certs/es01/es01.crt ]; then
+        if [ ! -f config/certs/elastic/elastic.crt ]; then
           echo "Generating node certificates...";
           cat > config/certs/instances.yml <<INNEREOF
       instances:
-        - name: es01
-          dns: [es01, localhost, ${HOST_NAME}]
+        - name: elastic
+          dns: [elastic, localhost, ${HOST_NAME}]
           ip: [127.0.0.1, ${HOST_IP}]
         - name: kibana
           dns: [kibana, localhost, ${HOST_NAME}]
@@ -979,9 +979,9 @@ services:
       '
     networks: [elastic]
 
-  es01:
+  elastic:
     image: ${ES_IMAGE}
-    container_name: es01
+    container_name: elastic
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
@@ -992,13 +992,13 @@ services:
     logging:
       driver: journald
       options:
-        tag: "elastic-es01"
+        tag: "elastic-elastic"
     volumes:
       - /opt/elastic-stack/certs:/usr/share/elasticsearch/config/certs:z
       - /opt/elastic-stack/esdata:/usr/share/elasticsearch/data:Z
     ports: ["9200:9200"]
     environment:
-      - node.name=es01
+      - node.name=elastic
       - cluster.name=elastic-stack
       - discovery.type=single-node
       - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
@@ -1010,15 +1010,15 @@ services:
       - xpack.security.audit.enabled=true
       - xpack.security.audit.logfile.events.include=access_denied,access_granted,anonymous_access_denied,authentication_failed,connection_denied,tampered_request,run_as_denied,run_as_granted
       - xpack.security.http.ssl.enabled=true
-      - xpack.security.http.ssl.key=certs/es01/es01.key
-      - xpack.security.http.ssl.certificate=certs/es01/es01.crt
+      - xpack.security.http.ssl.key=certs/elastic/elastic.key
+      - xpack.security.http.ssl.certificate=certs/elastic/elastic.crt
       - xpack.security.http.ssl.certificate_authorities=certs/ca/ca.crt
       - xpack.security.http.ssl.supported_protocols=TLSv1.3,TLSv1.2
       - xpack.security.http.ssl.cipher_suites=TLS_AES_256_GCM_SHA384,TLS_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
       - xpack.security.transport.ssl.enabled=true
       - xpack.security.transport.ssl.verification_mode=certificate
-      - xpack.security.transport.ssl.key=certs/es01/es01.key
-      - xpack.security.transport.ssl.certificate=certs/es01/es01.crt
+      - xpack.security.transport.ssl.key=certs/elastic/elastic.key
+      - xpack.security.transport.ssl.certificate=certs/elastic/elastic.crt
       - xpack.security.transport.ssl.certificate_authorities=certs/ca/ca.crt
       - xpack.security.transport.ssl.supported_protocols=TLSv1.3,TLSv1.2
     ulimits:
@@ -1054,7 +1054,7 @@ services:
     environment:
       - SERVER_NAME=${HOST_NAME}
       - SERVER_HOST=0.0.0.0
-      - ELASTICSEARCH_HOSTS=https://es01:9200
+      - ELASTICSEARCH_HOSTS=https://elastic:9200
       - NODE_OPTIONS=--max-old-space-size=2048
       - ELASTICSEARCH_USERNAME=kibana_system
       - ELASTICSEARCH_PASSWORD=${KIBANA_SYSTEM_PASSWORD}
@@ -1095,7 +1095,7 @@ services:
       - "${HOST_NAME}:${HOST_IP}"
     environment:
       - FLEET_SERVER_ENABLE=true
-      - FLEET_SERVER_ELASTICSEARCH_HOST=https://es01:9200
+      - FLEET_SERVER_ELASTICSEARCH_HOST=https://elastic:9200
       - FLEET_SERVER_ELASTICSEARCH_CA=/usr/share/elastic-agent/certs/ca/ca.crt
       - FLEET_SERVER_SERVICE_TOKEN=${FLEET_SERVER_SERVICE_TOKEN:-}
       - FLEET_SERVER_POLICY_ID=fleet-server-policy
@@ -1110,7 +1110,7 @@ services:
       - KIBANA_FLEET_CA=/usr/share/elastic-agent/certs/ca/ca.crt
       - KIBANA_HOST=https://kibana:5601
       - FLEET_CA=/usr/share/elastic-agent/certs/ca/ca.crt
-      - ELASTICSEARCH_HOST=https://es01:9200
+      - ELASTICSEARCH_HOST=https://elastic:9200
       - ELASTICSEARCH_CA=/usr/share/elastic-agent/certs/ca/ca.crt
     networks: [elastic]
 YAML
@@ -1229,7 +1229,7 @@ CURL_CA=(curl -sS --max-time 10 --cacert /opt/elastic-stack/certs/ca/ca.crt)
 normalize_certs() {
   local base="$STACK_DIR/certs"
   [ -f "$base/ca/ca.crt" ] || { echo "ERROR: missing $base/ca/ca.crt" >&2; return 1; }
-  for svc in es01 kibana fleet-server; do
+  for svc in elastic kibana fleet-server; do
     local crt="$base/$svc/$svc.crt"
     [ -f "$crt" ] || { echo "ERROR: missing $crt" >&2; return 1; }
     local n
@@ -1241,8 +1241,8 @@ normalize_certs() {
   done
   find "$base" -type d -exec chmod 750 {} \;
   chown -R 1000:0 "$base"
-  chmod 750 "$base" "$base/ca" "$base/es01" "$base/kibana" "$base/fleet-server"
-  chmod 640 "$base"/ca/* "$base"/es01/* "$base"/kibana/* "$base"/fleet-server/* 2>/dev/null || true
+  chmod 750 "$base" "$base/ca" "$base/elastic" "$base/kibana" "$base/fleet-server"
+  chmod 640 "$base"/ca/* "$base"/elastic/* "$base"/kibana/* "$base"/fleet-server/* 2>/dev/null || true
   echo "TLS certificates ready."
 }
 
@@ -1255,7 +1255,7 @@ reset_elastic_password() {
   # Reset elastic via CLI to a temp password, then set it to ELASTIC_PASSWORD from .env via REST.
   # Keeps ES and .env synchronized to the configured password (never overwrites .env with random).
   local out tmp_pw code
-  out=$(podman exec es01 bin/elasticsearch-reset-password --url https://localhost:9200 -u elastic -a -b -f 2>&1) || { echo "$out" >&2; return 1; }
+  out=$(podman exec elastic bin/elasticsearch-reset-password --url https://localhost:9200 -u elastic -a -b -f 2>&1) || { echo "$out" >&2; return 1; }
   tmp_pw=$(printf '%s\n' "$out" | sed -n 's/.*New \(password\|value\):[[:space:]]*//p' | tail -n 1 | tr -d '\r' | tr -d ' ')
   if [ -z "$tmp_pw" ]; then
     echo "ERROR: could not parse temp elastic password from CLI output: $out" >&2
@@ -1341,7 +1341,7 @@ set_es_fips() { # true|false
     printf 'ES_FIPS=%s\n' "$1" >> "$STACK_DIR/.env"
   fi
   export ES_FIPS="$1"
-  $COMPOSE up -d es01
+  $COMPOSE up -d elastic
 }
 
 ensure_master_and_license() {
@@ -1357,7 +1357,7 @@ ensure_master_and_license() {
     set +e; wait_master 60; rc=$?; set -e
     [ "$rc" = "0" ] && { echo "Elasticsearch master is up."; return 0; }
   fi
-  if [ "$want_fips" = "true" ] && podman logs es01 2>&1 | grep -q "FIPS mode cannot be used with a"; then
+  if [ "$want_fips" = "true" ] && podman logs elastic 2>&1 | grep -q "FIPS mode cannot be used with a"; then
     echo "Detected FIPS + BASIC license deadlock."
     echo "Bootstrapping with FIPS temporarily disabled so the staged license can be applied..."
     set_es_fips false
@@ -1368,7 +1368,7 @@ ensure_master_and_license() {
     fi
     if [ "$rc" != "0" ]; then
       echo "ERROR: Elasticsearch master not ready during FIPS-off bootstrap." >&2
-      podman logs --tail 60 es01 >&2 || true
+      podman logs --tail 60 elastic >&2 || true
       return 1
     fi
     ensure_elastic_password || true
@@ -1388,7 +1388,7 @@ ensure_master_and_license() {
         sleep 15
       done
       echo "ERROR: Elasticsearch failed to reach FIPS + green state after retries." >&2
-      podman logs --tail 60 es01 >&2 || true
+      podman logs --tail 60 elastic >&2 || true
       return 1
     fi
     echo "ERROR: Could not apply a Platinum/Enterprise license for FIPS mode." >&2
@@ -1409,7 +1409,7 @@ ensure_master_and_license() {
     echo "Elasticsearch master is up."; return 0
   fi
   echo "ERROR: Elasticsearch not ready (no elected master responding to authenticated API)." >&2
-  podman logs --tail 100 es01 >&2 || true
+  podman logs --tail 100 elastic >&2 || true
   return 1
 }
 
@@ -1456,7 +1456,7 @@ case "${1:-up}" in
     fi
 
     export ES_FIPS="${ES_FIPS:-true}"
-    $COMPOSE up -d es01
+    $COMPOSE up -d elastic
     ensure_master_and_license
 
     ensure_elastic_password || { echo "ERROR: cannot authenticate to Elasticsearch as elastic" >&2; exit 1; }
