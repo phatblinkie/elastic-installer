@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-INSTALLER_VERSION="1.2.8"
+INSTALLER_VERSION="1.2.14"
 DEFAULT_PASSWORD="${DEFAULT_PASSWORD:-default_PASSWORD_8675309}"
 
 STACK_VERSION="${STACK_VERSION:-9.5.6}"
@@ -31,8 +31,9 @@ AGENT_IMAGE_LEGACY2="docker.elastic.co/beats/elastic-agent:${STACK_VERSION}"
 ES_FIPS="${ES_FIPS:-true}"
 
 # Airgap / Elastic Defend support (auto-enabled when EPR tarball/image is present)
-AIRGAP="" 
-EPR_IMAGE="docker.elastic.co/package-registry/distribution:${STACK_VERSION}"
+# Default to FIPS-enabled EPR image; airgap on by default for this installer.
+AIRGAP="true"
+EPR_IMAGE="docker.elastic.co/package-registry/distribution:${STACK_VERSION}-fips"
 EPR_IMAGE_FIPS="docker.elastic.co/package-registry/distribution:${STACK_VERSION}-fips"
 NGINX_IMAGE="registry1.dso.mil/ironbank/opensource/nginx/nginx:1.31.11"
 ARTIFACTS_PORT="${ARTIFACTS_PORT:-9080}"
@@ -100,7 +101,7 @@ while [[ $# -gt 0 ]]; do
     --setup-disk) SETUP_DISK=true; FORCE_DISK_SETUP=true; shift ;;
     --skip-disk-setup) SKIP_DISK_SETUP=true; shift ;;
     --stack-dir) STACK_DIR="$2"; shift 2 ;;
-    --version) STACK_VERSION="$2"; ES_IMAGE="registry1.dso.mil/ironbank/elastic/elasticsearch/elasticsearch:${STACK_VERSION}"; KIBANA_IMAGE="registry1.dso.mil/ironbank/elastic/kibana/kibana:${STACK_VERSION}"; AGENT_IMAGE="registry1.dso.mil/ironbank/elastic/beats/elastic-agent:${STACK_VERSION}"; ES_IMAGE_LEGACY="docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}"; KIBANA_IMAGE_LEGACY="docker.elastic.co/kibana/kibana:${STACK_VERSION}"; AGENT_IMAGE_LEGACY="docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}"; AGENT_IMAGE_LEGACY2="docker.elastic.co/beats/elastic-agent:${STACK_VERSION}"; EPR_IMAGE="docker.elastic.co/package-registry/distribution:${STACK_VERSION}"; EPR_IMAGE_FIPS="docker.elastic.co/package-registry/distribution:${STACK_VERSION}-fips"; shift 2 ;;
+    --version) STACK_VERSION="$2"; ES_IMAGE="registry1.dso.mil/ironbank/elastic/elasticsearch/elasticsearch:${STACK_VERSION}"; KIBANA_IMAGE="registry1.dso.mil/ironbank/elastic/kibana/kibana:${STACK_VERSION}"; AGENT_IMAGE="registry1.dso.mil/ironbank/elastic/beats/elastic-agent:${STACK_VERSION}"; ES_IMAGE_LEGACY="docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}"; KIBANA_IMAGE_LEGACY="docker.elastic.co/kibana/kibana:${STACK_VERSION}"; AGENT_IMAGE_LEGACY="docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}"; AGENT_IMAGE_LEGACY2="docker.elastic.co/beats/elastic-agent:${STACK_VERSION}"; EPR_IMAGE="docker.elastic.co/package-registry/distribution:${STACK_VERSION}-fips"; EPR_IMAGE_FIPS="docker.elastic.co/package-registry/distribution:${STACK_VERSION}-fips"; shift 2 ;;
     --image-dir) IMAGE_DIR="$2"; shift 2 ;;
     --tmpdir) TMPDIR_BASE="$2"; shift 2 ;;
     --rpm-dir) RPM_DIR="$2"; shift 2 ;;
@@ -182,7 +183,7 @@ fi
 
 # Auto-enable airgap when the EPR tarball or image is present (allows zero-arg airgap installs).
 if [[ -z "$AIRGAP" ]]; then
-  if [[ -f "$IMAGE_DIR/package-registry-${STACK_VERSION}.tar.gz" ]] ||      (command -v podman >/dev/null 2>&1 && podman image exists "$EPR_IMAGE" 2>/dev/null); then
+  if [[ -f "$IMAGE_DIR/package-registry-${STACK_VERSION}-fips.tar.gz" ]] || [[ -f "$IMAGE_DIR/package-registry-${STACK_VERSION}.tar.gz" ]] ||      (command -v podman >/dev/null 2>&1 && podman image exists "$EPR_IMAGE" 2>/dev/null); then
     AIRGAP=true
   else
     AIRGAP=false
@@ -618,7 +619,7 @@ chown -R 1000:0 "$STACK_DIR"/{certs,config,esdata,kibanadata}
 chown -R root:root "$STACK_DIR/fleetdata"
 chmod 2770 "$STACK_DIR"/{certs,config,esdata,kibanadata,fleetdata}
 
-cat > "$STACK_DIR/config/kibana.yml" <<'KIBANAYML'
+cat > "$STACK_DIR/config/kibana.yml" <<KIBANAYML
 xpack.security.loginAssistanceMessage: |
   You are accessing a U.S. Government (USG) Information System (IS) that is provided for USG-authorized use only. By using this IS (which includes any device attached to this IS), you consent to the following conditions: The USG routinely intercepts and monitors communications on this IS for purposes including, but not limited to, penetration testing, COMSEC monitoring, network operations and defense, personnel misconduct (PM), law enforcement (LE), and counterintelligence (CI) investigations.
 xpack.security.session.idleTimeout: "15m"
@@ -626,9 +627,16 @@ xpack.security.session.lifespan: "8h"
 server.ssl.supportedProtocols: ["TLSv1.3", "TLSv1.2"]
 server.securityResponseHeaders.strictTransportSecurity: "max-age=31536000; includeSubDomains"
 # Airgap Fleet configuration (must be in kibana.yml — not supported via env vars).
-xpack.fleet.registryUrl: "${EPR_URL:-}"
 xpack.fleet.isAirGapped: ${AIRGAP:-false}
 KIBANAYML
+
+# Only set registryUrl when an EPR URL is configured (Kibana rejects an empty string).
+if [[ -n "${EPR_URL:-}" ]]; then
+  cat >> "$STACK_DIR/config/kibana.yml" <<KIBANAYML
+
+xpack.fleet.registryUrl: "${EPR_URL}"
+KIBANAYML
+fi
 chown 1000:0 "$STACK_DIR/config/kibana.yml"
 chmod 640 "$STACK_DIR/config/kibana.yml"
 
@@ -722,7 +730,7 @@ load_or_pull() {
   if podman image exists "$image"; then log "Image present: $image"; return 0; fi
   for src in "${pull_sources[@]}"; do
     if podman image exists "$src"; then
-      log "Retaging existing image $src -> $image"
+      log "Retagting existing image $src -> $image"
       podman tag "$src" "$image"
       return 0
     fi
@@ -767,11 +775,12 @@ else
 fi
 
 if [[ "$AIRGAP" == "true" ]]; then
-  # EPR: upstream Elastic distribution image (no Iron Bank equivalent confirmed).
+  # EPR: upstream Elastic distribution image. FIPS preferred; fall back to non-FIPS if FIPS unavailable.
   # Prefer a local tarball for true airgap; fall through to upstream pull.
-  # load_or_pull "$EPR_IMAGE" "$IMAGE_DIR/package-registry-${STACK_VERSION}.tar.gz" "$EPR_IMAGE"
-  # EPR FIPS variant (if explicitly requested via --epr-image or auto-detected).
-  load_or_pull "$EPR_IMAGE_FIPS" "$IMAGE_DIR/package-registry-${STACK_VERSION}-fips.tar.gz" "$EPR_IMAGE_FIPS"
+  load_or_pull "$EPR_IMAGE" "$IMAGE_DIR/package-registry-${STACK_VERSION}-fips.tar.gz" "$EPR_IMAGE"
+  if [[ "$EPR_IMAGE" != "$EPR_IMAGE_FIPS" ]]; then
+    load_or_pull "$EPR_IMAGE_FIPS" "$IMAGE_DIR/package-registry-${STACK_VERSION}-fips.tar.gz" "$EPR_IMAGE_FIPS"
+  fi
 
   # Artifacts web server: local tar preferred; pull from CDN if none found.
   if [[ -f "$IMAGE_DIR/nginx-$(basename "${NGINX_IMAGE##*:}").tar.gz" ]]; then
@@ -863,6 +872,15 @@ rm -f "$tmplic"
 #   /endpoint-artifacts/       -> mirrored Elastic Defend endpoint artifacts (artifacts.security.elastic.co layout)
 # ETag is required for Elastic Defend artifact updates.
 mkdir -p "$STACK_DIR"/{artifacts/downloads,artifacts/endpoint-artifacts,artifacts/nginx}
+
+# If the installer's artifacts dir is populated and the stack dir is empty,
+# auto-copy them over so Fleet/Defend artifacts are available immediately.
+if [[ -d /opt/elastic-installer/artifacts && -z "$(ls -A "$STACK_DIR/artifacts/downloads/" 2>/dev/null)" ]]; then
+  log "Copying airgap artifacts from /opt/elastic-installer/artifacts/ to $STACK_DIR/artifacts/ ..."
+  cp -rvn /opt/elastic-installer/artifacts/downloads/* "$STACK_DIR/artifacts/downloads/" 2>/dev/null || true
+  cp -rvn /opt/elastic-installer/artifacts/endpoint-artifacts/* "$STACK_DIR/artifacts/endpoint-artifacts/" 2>/dev/null || true
+  chmod -R 755 "$STACK_DIR/artifacts/downloads" "$STACK_DIR/artifacts/endpoint-artifacts" 2>/dev/null || true
+fi
 cat > "$STACK_DIR/artifacts/nginx/artifacts.conf" <<'NGINX'
 map $sent_http_etag $elastic_etag {
   "~(.*)-(.*)" "$1$2";
@@ -1049,8 +1067,6 @@ services:
       - XPACK_REPORTING_ENCRYPTIONKEY=${ENCRYPTION_KEY}
       - XPACK_FLEET_AGENTS_FLEET_SERVER_HOSTS=["https://${HOST_NAME}:8220"]
       - XPACK_FLEET_AGENTS_ELASTICSEARCH_HOSTS=["https://${HOST_NAME}:9200"]
-      - XPACK_FLEET_ISAIRGAPPED=${AIRGAP:-false}
-      - EPR_URL=${EPR_URL}
     healthcheck:
       test: ["CMD-SHELL", "curl -s -k https://localhost:5601/api/status | grep -q '\"level\":\"available\"'"]
       interval: 10s
@@ -1103,9 +1119,8 @@ YAML
 if [[ "${AIRGAP}" == "true" ]]; then
   cat >> "$STACK_DIR/compose.yaml" <<'YAML'
 
-  # Local Elastic Package Registry (airgap). Version must match the stack.
-  # Upstream image: docker.elastic.co/package-registry/distribution:${STACK_VERSION}
-  # (No Iron Bank EPR image was available at time of writing; swap EPR_IMAGE if one exists.)
+  # Local Elastic Package Registry (airgap). FIPS variant preferred; version must match the stack.
+  # Upstream image: docker.elastic.co/package-registry/distribution:${STACK_VERSION}-fips
   package-registry:
     image: ${EPR_IMAGE}
     container_name: elastic-package-registry
@@ -1513,8 +1528,8 @@ case "${1:-up}" in
       echo "NOTE: For Elastic Defend, set each policy's advanced artifact base URL to http://${HOST_NAME}:${ARTIFACTS_PORT:-9080}/endpoint-artifacts/ (per OS) in the integration policy."
 
       # Pre-flight check: warn if artifact directories are empty before Fleet starts.
-      DL_COUNT=$(find "$STACK_DIR/artifacts/downloads/" -maxdepth 1 -type f 2>/dev/null | wc -l || echo 0)
-      EP_COUNT=$(find "$STACK_DIR/artifacts/endpoint-artifacts/" -maxdepth 1 -type f 2>/dev/null | wc -l || echo 0)
+      DL_COUNT=$(find "$STACK_DIR/artifacts/downloads/" -type f 2>/dev/null | wc -l || echo 0)
+      EP_COUNT=$(find "$STACK_DIR/artifacts/endpoint-artifacts/" -type f 2>/dev/null | wc -l || echo 0)
       if [ "$DL_COUNT" -eq 0 ]; then
         echo "WARN: artifacts/downloads/ is empty — Fleet agents won't download binaries until populated."
       else
@@ -1647,8 +1662,8 @@ cat > /root/README-elastic-stack.md <<EOF
 - Elasticsearch FIPS: ${ES_FIPS} (requires Platinum/Enterprise license; bootstrapped automatically)
 
 ## Airgap / Elastic Defend (Airgap=${AIRGAP})
-- Local Package Registry (EPR): docker.elastic.co/package-registry/distribution:${STACK_VERSION}
-  (Upstream Elastic image; no Iron Bank EPR build exists for 9.5.6.)
+- Local Package Registry (EPR): docker.elastic.co/package-registry/distribution:${STACK_VERSION}-fips
+  (FIPS variant preferred; falls back to non-FIPS if FIPS image unavailable.)
 - Artifact server: ${NGINX_IMAGE} on port ${ARTIFACTS_PORT:-9080}
   - Agent binaries:   ${STACK_DIR}/artifacts/downloads/
   - Defend artifacts: ${STACK_DIR}/artifacts/endpoint-artifacts/
