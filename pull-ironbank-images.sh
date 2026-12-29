@@ -53,10 +53,10 @@ fi
 read -r -p "Pull upstream Elastic Package Registry (EPR) image? [Y/n]: " DO_EPR
 DO_EPR=${DO_EPR:-Y}
 if [[ "$DO_EPR" =~ ^[Yy]$ ]]; then
-  EPR_IMAGE="docker.elastic.co/package-registry/distribution:${STACK_VERSION}"
+  EPR_IMAGE="docker.elastic.co/package-registry/distribution:${STACK_VERSION}-fips"
   echo "Pulling ${EPR_IMAGE} (upstream; no Iron Bank EPR confirmed)..."
   podman pull "$EPR_IMAGE"
-  podman save "$EPR_IMAGE" | gzip > "${OUT_DIR}/package-registry-${STACK_VERSION}.tar.gz"
+  podman save "$EPR_IMAGE" | gzip > "${OUT_DIR}/package-registry-${STACK_VERSION}-fips.tar.gz"
 fi
 
 read -r -p "Pull Nginx Proxy Manager (NOT Iron Bank / NOT FIPS, optional)? [y/N]: " DO_NPM

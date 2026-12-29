@@ -722,7 +722,7 @@ load_or_pull() {
   if podman image exists "$image"; then log "Image present: $image"; return 0; fi
   for src in "${pull_sources[@]}"; do
     if podman image exists "$src"; then
-      log "Retagting existing image $src -> $image"
+      log "Retaging existing image $src -> $image"
       podman tag "$src" "$image"
       return 0
     fi
@@ -769,7 +769,7 @@ fi
 if [[ "$AIRGAP" == "true" ]]; then
   # EPR: upstream Elastic distribution image (no Iron Bank equivalent confirmed).
   # Prefer a local tarball for true airgap; fall through to upstream pull.
-  load_or_pull "$EPR_IMAGE" "$IMAGE_DIR/package-registry-${STACK_VERSION}.tar.gz" "$EPR_IMAGE"
+  # load_or_pull "$EPR_IMAGE" "$IMAGE_DIR/package-registry-${STACK_VERSION}.tar.gz" "$EPR_IMAGE"
   # EPR FIPS variant (if explicitly requested via --epr-image or auto-detected).
   load_or_pull "$EPR_IMAGE_FIPS" "$IMAGE_DIR/package-registry-${STACK_VERSION}-fips.tar.gz" "$EPR_IMAGE_FIPS"
 
